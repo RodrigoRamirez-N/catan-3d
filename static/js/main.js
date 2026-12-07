@@ -227,6 +227,8 @@ class CatanApp {
     this.victoryShown = false;
     this.sceneCtrl.stopVictoryOrbit();
     this.sceneCtrl.clearInteractiveTargets();
+    this.piecesCtrl.clearAll();
+    this.hud.resetLog();
     localStorage.removeItem(SESSION_KEY);
     if (window.location.search) {
       window.history.replaceState({}, '', '/');
@@ -234,6 +236,14 @@ class CatanApp {
     this.modals.close();
     this.hud.hide();
     this.lobby.renderLanding();
+    fetch('/api/preview-board')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((board) => {
+        if (board && !this.gameState) {
+          this.sceneCtrl.loadBoard(board);
+        }
+      })
+      .catch(() => {});
   }
 
   _connectWS() {
@@ -261,6 +271,13 @@ class CatanApp {
     };
 
     ws.onclose = (ev) => {
+      if (ev.code === 4000) {
+        // Superseded by another browser tab: halt auto-reconnect without wiping localStorage
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+        this.toast('Esta partida se abrió en otra pestaña. Recarga para retomarla aquí.');
+        return;
+      }
       if (ev.code === 4001 || ev.code === 4004) {
         this.toast('La sesión expiró o la sala ya no existe', true);
         this._leaveRoom();
@@ -282,6 +299,7 @@ class CatanApp {
   }
 
   _onStateSnapshot(msg) {
+    const prevPhase = this.gameState?.phase || null;
     this.roomState = msg.room;
     this.gameState = msg.game;
     const events = msg.events || [];
@@ -291,6 +309,15 @@ class CatanApp {
       this.modals.close();
       this.lobby.renderWaitingRoom(this.roomState, this.session?.player_id);
       return;
+    }
+
+    const isFreshMatch =
+      events.some((e) => e.type === 'game_started') ||
+      (prevPhase === 'GAME_OVER' && this.gameState.phase.startsWith('SETUP_'));
+    if (isFreshMatch) {
+      this.hud.resetLog();
+      this.sceneCtrl.stopVictoryOrbit();
+      this.victoryShown = false;
     }
 
     this.lobby.hide();

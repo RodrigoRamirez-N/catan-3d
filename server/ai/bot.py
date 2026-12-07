@@ -18,75 +18,78 @@ def execute_action(
     seq_before = game.events[-1].seq if game.events else 0
     atype = action.get("type")
 
-    if atype == "place_setup_settlement":
-        game.place_setup_settlement(player_id, int(action["vertex_id"]))
-    elif atype == "place_setup_road":
-        game.place_setup_road(player_id, int(action["edge_id"]))
-    elif atype == "roll_dice":
-        game.roll_dice(player_id)
-    elif atype == "discard_cards":
-        game.discard_cards(player_id, action.get("cards", {}))
-    elif atype == "move_robber":
-        game.move_robber(player_id, int(action["hex_id"]))
-    elif atype == "steal_card":
-        game.steal_card(player_id, str(action["victim_id"]))
-    elif atype == "build_road":
-        game.build_road(player_id, int(action["edge_id"]))
-    elif atype == "build_settlement":
-        game.build_settlement(player_id, int(action["vertex_id"]))
-    elif atype == "build_city":
-        game.build_city(player_id, int(action["vertex_id"]))
-    elif atype == "buy_dev_card":
-        game.buy_dev_card(player_id)
-    elif atype == "play_knight":
-        game.play_knight(player_id)
-    elif atype == "play_road_building":
-        game.play_road_building(player_id)
-    elif atype == "place_free_road":
-        game.place_free_road(player_id, int(action["edge_id"]))
-    elif atype == "play_year_of_plenty":
-        game.play_year_of_plenty(
-            player_id, str(action["res1"]), str(action["res2"])
-        )
-    elif atype == "play_monopoly":
-        game.play_monopoly(player_id, str(action["resource"]))
-    elif atype == "bank_trade":
-        game.bank_trade(
-            player_id,
-            str(action["give_resource"]),
-            str(action["receive_resource"]),
-            int(action.get("count", 1)),
-        )
-    elif atype == "propose_trade":
-        game.propose_trade(
-            player_id,
-            action.get("give", {}),
-            action.get("want", {}),
-            target_ids=action.get("target_ids"),
-            expires_at=action.get("expires_at"),
-            is_bot_offer=bool(action.get("is_bot_offer", False)),
-        )
-    elif atype == "respond_trade":
-        game.respond_trade(
-            player_id,
-            str(action["offer_id"]),
-            str(action["action"]),
-            counter_give=action.get("counter_give"),
-            counter_want=action.get("counter_want"),
-        )
-    elif atype == "confirm_trade":
-        game.confirm_trade(
-            player_id,
-            str(action["offer_id"]),
-            str(action["partner_id"]),
-            use_counter=bool(action.get("use_counter", False)),
-        )
-    elif atype == "cancel_trade":
-        game.cancel_trade(player_id, reason=str(action.get("reason", "cancelled")))
-    elif atype == "end_turn":
-        game.end_turn(player_id)
-    else:
-        raise ActionError("UNKNOWN_ACTION", f"Acción desconocida: {atype}")
+    try:
+        if atype == "place_setup_settlement":
+            game.place_setup_settlement(player_id, int(action["vertex_id"]))
+        elif atype == "place_setup_road":
+            game.place_setup_road(player_id, int(action["edge_id"]))
+        elif atype == "roll_dice":
+            game.roll_dice(player_id)
+        elif atype == "discard_cards":
+            game.discard_cards(player_id, action.get("cards", {}))
+        elif atype == "move_robber":
+            game.move_robber(player_id, int(action["hex_id"]))
+        elif atype == "steal_card":
+            game.steal_card(player_id, str(action["victim_id"]))
+        elif atype == "build_road":
+            game.build_road(player_id, int(action["edge_id"]))
+        elif atype == "build_settlement":
+            game.build_settlement(player_id, int(action["vertex_id"]))
+        elif atype == "build_city":
+            game.build_city(player_id, int(action["vertex_id"]))
+        elif atype == "buy_dev_card":
+            game.buy_dev_card(player_id)
+        elif atype == "play_knight":
+            game.play_knight(player_id)
+        elif atype == "play_road_building":
+            game.play_road_building(player_id)
+        elif atype == "place_free_road":
+            game.place_free_road(player_id, int(action["edge_id"]))
+        elif atype == "play_year_of_plenty":
+            game.play_year_of_plenty(
+                player_id, str(action["res1"]), str(action["res2"])
+            )
+        elif atype == "play_monopoly":
+            game.play_monopoly(player_id, str(action["resource"]))
+        elif atype == "bank_trade":
+            game.bank_trade(
+                player_id,
+                str(action["give_resource"]),
+                str(action["receive_resource"]),
+                int(action.get("count", 1)),
+            )
+        elif atype == "propose_trade":
+            game.propose_trade(
+                player_id,
+                action.get("give", {}),
+                action.get("want", {}),
+                target_ids=action.get("target_ids"),
+                expires_at=action.get("expires_at"),
+                is_bot_offer=bool(action.get("is_bot_offer", False)),
+            )
+        elif atype == "respond_trade":
+            game.respond_trade(
+                player_id,
+                str(action["offer_id"]),
+                str(action["action"]),
+                counter_give=action.get("counter_give"),
+                counter_want=action.get("counter_want"),
+            )
+        elif atype == "confirm_trade":
+            game.confirm_trade(
+                player_id,
+                str(action["offer_id"]),
+                str(action["partner_id"]),
+                use_counter=bool(action.get("use_counter", False)),
+            )
+        elif atype == "cancel_trade":
+            game.cancel_trade(player_id, reason=str(action.get("reason", "cancelled")))
+        elif atype == "end_turn":
+            game.end_turn(player_id)
+        else:
+            raise ActionError("UNKNOWN_ACTION", f"Acción desconocida: {atype}")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ActionError("INVALID_PAYLOAD", "Parámetros de acción inválidos.") from exc
 
     return game.pop_events_since(seq_before)
 

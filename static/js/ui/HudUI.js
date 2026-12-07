@@ -12,6 +12,14 @@ const RESOURCES = [
 
 const RES_BY_ID = Object.fromEntries(RESOURCES.map((r) => [r.id, r]));
 
+const DEV_LABELS_ES = {
+  knight: 'Caballero',
+  road_building: 'Construcción de Carreteras',
+  year_of_plenty: 'Año de Abundancia',
+  monopoly: 'Monopolio',
+  victory_point: 'Punto de Victoria',
+};
+
 function esc(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -98,6 +106,11 @@ export class HudUI {
     if (typeof muted === 'boolean') this.muted = muted;
   }
 
+  resetLog() {
+    this.logEntries = [];
+    this._renderLog();
+  }
+
   appendEvents(events, gameView) {
     if (!events || !gameView) return;
     const nameOf = (pid) => gameView.players.find((p) => p.id === pid)?.name || pid;
@@ -105,13 +118,17 @@ export class HudUI {
       const p = ev.payload || {};
       let line = null;
       if (ev.type === 'dice_rolled') line = `🎲 ${nameOf(p.player_id)} sacó ${p.d1} + ${p.d2} = ${p.total}`;
+      else if (ev.type === 'resources_produced' && Array.isArray(p.shortages) && p.shortages.length > 0) {
+        const names = p.shortages.map((r) => RES_BY_ID[r]?.label || r).join(', ');
+        line = `⚠️ Escasez en la banca: sin reparto de ${names}`;
+      }
       else if (ev.type === 'settlement_built') line = `🏠 ${nameOf(p.player_id)} construyó un Poblado`;
       else if (ev.type === 'city_built') line = `🏰 ${nameOf(p.player_id)} mejoró a Ciudad`;
       else if (ev.type === 'road_built') line = `🛣️ ${nameOf(p.player_id)} construyó un Camino`;
       else if (ev.type === 'robber_moved') line = `🥷 ${nameOf(p.player_id)} movió el Ladrón`;
       else if (ev.type === 'resource_stolen') line = `⚡ ${nameOf(p.thief_id)} robó 1 carta a ${nameOf(p.victim_id)}`;
       else if (ev.type === 'dev_card_bought') line = `🃏 ${nameOf(p.player_id)} compró carta de Desarrollo`;
-      else if (ev.type === 'dev_card_played') line = `✨ ${nameOf(p.player_id)} jugó ${p.kind}`;
+      else if (ev.type === 'dev_card_played') line = `✨ ${nameOf(p.player_id)} jugó ${DEV_LABELS_ES[p.kind] || p.kind}`;
       else if (ev.type === 'bank_trade') line = `⚓ ${nameOf(p.player_id)} cambió ${p.give_amount} ${RES_BY_ID[p.give_resource]?.label} por ${p.receive_amount} ${RES_BY_ID[p.receive_resource]?.label}`;
       else if (ev.type === 'trade_completed') line = `🤝 Trato cerrado entre ${nameOf(p.proposer_id)} y ${nameOf(p.partner_id)}`;
       else if (ev.type === 'award_changed' && p.new_holder) {

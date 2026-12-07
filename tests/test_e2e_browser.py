@@ -225,3 +225,96 @@ def test_two_tab_multiplayer_private_hands_and_reload_reconnect(live_server):
         assert console_errors == [], f"Multiplayer console errors: {console_errors}"
         br1.close()
         br2.close()
+
+
+def test_review_fixes_rematch_cleanup_sails_hud_spanish_log_and_code_4000(live_server):
+    """Covers Review Critical #1, Important #5, #7, #9, #10 in live WebGL browser."""
+    base_url, app = live_server
+    with sync_playwright() as p:
+        br = _launch_browser(p)
+        ctx = br.new_context(viewport={"width": 1366, "height": 840})
+        page = ctx.new_page()
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_selector('[data-testid="btn-play-solo"]', timeout=15000)
+
+        # Important #5: Solo players dropdown option text must fit without clipping
+        solo_opt_text = page.evaluate("() => document.querySelector('#solo-players option[value=\"4\"]').textContent")
+        assert len(solo_opt_text) <= 16
+
+        # Launch solo game
+        page.fill('[data-testid="player-name-input"]', "Rodrigo")
+        page.click('[data-testid="btn-play-solo"]')
+        page.wait_for_selector('[data-testid="hand-dock"]', timeout=15000)
+        page.wait_for_function("() => window.__catanApp.sceneCtrl.oceanAndSky !== null", timeout=10000)
+
+        # Important #7: Each harbor sailboat must have 2 front-facing non-mirrored sails (not DoubleSide single plane)
+        sail_check = page.evaluate("""() => {
+            const boats = window.__catanApp.sceneCtrl.oceanAndSky.boats;
+            return boats.length === 9 && boats.every(b => {
+                const sails = b.group.children.filter(c => c.geometry && c.geometry.type === 'PlaneGeometry');
+                return sails.length === 2 && sails.every(s => s.material.side === 0); // THREE.FrontSide === 0
+            });
+        }""")
+        assert sail_check is True, "Harbor sailboats must use two FrontSide planes so text is never mirrored"
+
+        # Important #5: Top bar must not collide vertically with log drawer or award/paused banners
+        hud_clear = page.evaluate("""() => {
+            const topRect = document.getElementById('hud-top').getBoundingClientRect();
+            const logRect = document.getElementById('hud-log-drawer').getBoundingClientRect();
+            return logRect.top >= topRect.bottom + 4;
+        }""")
+        assert hud_clear is True, "HUD top bar overlaps log drawer vertically"
+
+        # Important #10: Event log translates dev card kinds into Spanish & logs shortages
+        page.evaluate("""() => {
+            const a = window.__catanApp;
+            a.hud.appendEvents([
+                { type: 'dev_card_played', payload: { player_id: a.session.player_id, kind: 'road_building' } },
+                { type: 'resources_produced', payload: { payouts: [], shortages: ['wheat'] } }
+            ], a.gameState);
+        }""")
+        log_joined = page.evaluate("() => window.__catanApp.hud.logEntries.join(' | ')")
+        assert "Construcción de Carreteras" in log_joined
+        assert "road_building" not in log_joined
+        assert "Trigo" in log_joined
+
+        # Critical #1: On rematch, stale 3D pieces and old event log MUST be wiped clean!
+        code = page.evaluate("() => window.__catanApp.session.room_code")
+        room = app.state.room_manager.rooms[code]
+        # Force at least 1 piece on board then end game & trigger rematch
+        g = room.game
+        p0 = g.turn_order[0]
+        g.vertex_owners[0] = (p0, "settlement")
+        g.edge_owners[0] = p0
+        g.phase = "GAME_OVER"
+        g.winner_id = p0
+        page.evaluate("() => { const a = window.__catanApp; a.sceneCtrl.syncState(a.gameState); }")
+        # Sync server state with piece via rematch
+        page.evaluate("() => window.__catanApp._send({ type: 'rematch' })")
+        page.wait_for_function(
+            "() => window.__catanApp.gameState && window.__catanApp.gameState.phase.startsWith('SETUP_') && Object.keys(window.__catanApp.gameState.vertex_owners).length <= 3",
+            timeout=10000,
+        )
+        stale_count = page.evaluate("""() => {
+            const a = window.__catanApp;
+            const gVerts = new Set(Object.keys(a.gameState.vertex_owners).map(Number));
+            let stale = 0;
+            for (const vid of a.piecesCtrl.settlementMeshes.keys()) {
+                if (!gVerts.has(vid)) stale++;
+            }
+            return stale;
+        }""")
+        assert stale_count == 0, f"Found {stale_count} stale 3D settlement meshes after rematch!"
+        log_after_rematch = page.evaluate("() => window.__catanApp.hud.logEntries.join(' | ')")
+        assert "Construcción de Carreteras" not in log_after_rematch
+
+        # Important #9: Close code 4000 (duplicate tab) must NOT schedule reconnectTimer or wipe session
+        code_4000_safe = page.evaluate("""() => {
+            const a = window.__catanApp;
+            a.reconnectTimer = null;
+            a.ws.onclose({ code: 4000 });
+            return a.reconnectTimer === null && localStorage.getItem('catan_session_v1') !== null;
+        }""")
+        assert code_4000_safe is True, "Close code 4000 must stop reconnect loop without wiping session"
+
+        br.close()

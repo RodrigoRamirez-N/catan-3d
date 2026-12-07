@@ -181,6 +181,17 @@ export class CatanScene {
       const b = newBoard.hexes[i];
       if (!a || !b || a.terrain !== b.terrain || a.number !== b.number) return true;
     }
+    const oldHarbors = this.boardData.harbors || [];
+    const newHarbors = newBoard.harbors || [];
+    if (oldHarbors.length !== newHarbors.length) return true;
+    for (let i = 0; i < newHarbors.length; i++) {
+      if (
+        oldHarbors[i].kind !== newHarbors[i].kind ||
+        oldHarbors[i].edge_id !== newHarbors[i].edge_id
+      ) {
+        return true;
+      }
+    }
     return false;
   }
 

@@ -304,8 +304,14 @@ export class PiecesBuilder {
   syncPieces(gameView) {
     if (!this.boardData || !gameView) return;
 
-    // 1. Sync Settlements & Cities
+    // 1. Sync Settlements & Cities (including removing stale meshes on rematch/new game)
     const vOwners = gameView.vertex_owners || {};
+    for (const [vid, existing] of Array.from(this.settlementMeshes.entries())) {
+      if (!Object.prototype.hasOwnProperty.call(vOwners, String(vid))) {
+        this.piecesGroup.remove(existing.mesh);
+        this.settlementMeshes.delete(vid);
+      }
+    }
     for (const [vidStr, info] of Object.entries(vOwners)) {
       const vid = Number(vidStr);
       const existing = this.settlementMeshes.get(vid);
@@ -324,11 +330,21 @@ export class PiecesBuilder {
       this.settlementMeshes.set(vid, { mesh, kind: info.kind, playerId: info.player_id });
     }
 
-    // 2. Sync Roads
+    // 2. Sync Roads (including removing stale meshes on rematch/new game)
     const eOwners = gameView.edge_owners || {};
+    for (const [eid, existing] of Array.from(this.roadMeshes.entries())) {
+      if (!Object.prototype.hasOwnProperty.call(eOwners, String(eid))) {
+        this.piecesGroup.remove(existing.mesh);
+        this.roadMeshes.delete(eid);
+      }
+    }
     for (const [eidStr, pid] of Object.entries(eOwners)) {
       const eid = Number(eidStr);
-      if (this.roadMeshes.has(eid)) continue;
+      const existing = this.roadMeshes.get(eid);
+      if (existing && existing.playerId === pid) continue;
+      if (existing) {
+        this.piecesGroup.remove(existing.mesh);
+      }
       const e = this.boardData.edges[eid];
       const colorHex = this._colorForPlayer(gameView, pid);
       const mesh = this.createPieceMesh('road', colorHex, false);

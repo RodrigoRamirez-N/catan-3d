@@ -409,7 +409,7 @@ export class OceanAndSky {
       mast.castShadow = true;
       boat.add(mast);
 
-      // Painted crisp emblem sail (double-sided & gently illuminated so legible from any angle!)
+      // Two back-to-back FrontSide sails so harbor text NEVER appears mirrored from any angle!
       const sailTex = createSailTexture(harbor.kind);
       const sailMat = new THREE.MeshStandardMaterial({
         map: sailTex,
@@ -418,12 +418,17 @@ export class OceanAndSky {
         emissiveIntensity: 0.24,
         roughness: 0.62,
         metalness: 0.04,
-        side: THREE.DoubleSide,
+        side: THREE.FrontSide,
       });
-      const sail = new THREE.Mesh(new THREE.PlaneGeometry(1.12, 1.06), sailMat);
-      sail.position.set(0, 1.04, 0.06);
-      sail.castShadow = true;
-      boat.add(sail);
+      const sailGeo = new THREE.PlaneGeometry(1.12, 1.06);
+      const sailFront = new THREE.Mesh(sailGeo, sailMat);
+      sailFront.position.set(0, 1.04, 0.068);
+      sailFront.castShadow = true;
+      const sailBack = new THREE.Mesh(sailGeo, sailMat);
+      sailBack.position.set(0, 1.04, 0.048);
+      sailBack.rotation.y = Math.PI;
+      sailBack.castShadow = true;
+      boat.add(sailFront, sailBack);
 
       // Tiny warm glowing bow lantern (catches bloom!)
       const lantern = new THREE.Mesh(new THREE.SphereGeometry(0.075, 8, 8), lanternMat);

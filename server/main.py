@@ -110,9 +110,19 @@ def create_app(
         assert player_id is not None
         try:
             while True:
-                data = await ws.receive_json()
+                try:
+                    data = await ws.receive_json()
+                except ValueError:
+                    await ws.send_json(
+                        {"type": "error", "code": "INVALID_JSON", "message": "Mensaje JSON inválido."}
+                    )
+                    continue
                 if isinstance(data, dict):
                     await room_manager.handle_message(room, player_id, data)
+                else:
+                    await ws.send_json(
+                        {"type": "error", "code": "INVALID_PAYLOAD", "message": "Se esperaba un objeto JSON."}
+                    )
         except WebSocketDisconnect:
             await room_manager.disconnect_socket(room, player_id, ws)
         except Exception:

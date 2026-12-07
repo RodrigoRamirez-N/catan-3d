@@ -69,6 +69,7 @@ class Room:
     default_bot_difficulty: str = "tactical"
     host_id: str | None = None
     paused: bool = False
+    paused_at: float | None = None
     seats: list[Seat] = field(default_factory=list)
     game: CatanGame | None = None
     sockets: dict[str, WebSocket] = field(default_factory=dict)
@@ -308,6 +309,18 @@ class RoomManager:
             if seat.temp_bot_takeover:
                 seat.temp_bot_takeover = False
 
+            # Late reconnect host promotion: if current host disconnected past timeout, promote reconnecting human
+            if room.host_id != seat.player_id:
+                host_seat = room.seat_by_player_id(room.host_id) if room.host_id else None
+                if host_seat is None or (
+                    not host_seat.is_bot
+                    and not host_seat.connected
+                    and host_seat.disconnected_at is not None
+                    and (time.time() - host_seat.disconnected_at)
+                    >= self.disconnect_timeout_sec
+                ):
+                    room.host_id = seat.player_id
+
             self._sync_player_flags_to_game(room)
 
             # Send full snapshot with events=[] to reconnecting client (never replay stale events)
@@ -326,6 +339,24 @@ class RoomManager:
 
         return room, seat
 
+    def _mark_disconnected(self, room: Room, player_id: str) -> bool:
+        seat = room.seat_by_player_id(player_id)
+        if seat is None or seat.is_bot:
+            return False
+        if not seat.connected and seat.disconnected_at is not None:
+            return False
+        seat.connected = False
+        seat.disconnected_at = time.time()
+        self._sync_player_flags_to_game(room)
+
+        old_t = room.disconnect_tasks.pop(player_id, None)
+        if old_t is not None and not old_t.done():
+            old_t.cancel()
+        room.disconnect_tasks[player_id] = self._spawn_task(
+            room, self._handle_disconnect_timeout(room, player_id)
+        )
+        return True
+
     async def disconnect_socket(
         self, room: Room, player_id: str, ws: WebSocket
     ) -> None:
@@ -333,21 +364,8 @@ class RoomManager:
             if room.sockets.get(player_id) is not ws:
                 return
             room.sockets.pop(player_id, None)
-            seat = room.seat_by_player_id(player_id)
-            if seat is None:
-                return
-            seat.connected = False
-            seat.disconnected_at = time.time()
-            self._sync_player_flags_to_game(room)
-            await self._broadcast_state(room, events=[])
-
-            # Schedule >60s disconnect failover timer on the shared app loop
-            old_t = room.disconnect_tasks.pop(player_id, None)
-            if old_t is not None and not old_t.done():
-                old_t.cancel()
-            room.disconnect_tasks[player_id] = self._spawn_task(
-                room, self._handle_disconnect_timeout(room, player_id)
-            )
+            if self._mark_disconnected(room, player_id):
+                await self._broadcast_state(room, events=[])
 
     async def _handle_disconnect_timeout(self, room: Room, player_id: str) -> None:
         try:
@@ -411,13 +429,35 @@ class RoomManager:
 
                 if msg_type == "pause_room":
                     self._require_host(room, player_id)
-                    room.paused = True
+                    if not room.paused:
+                        room.paused = True
+                        room.paused_at = time.time()
+                        if room.trade_expiry_task and not room.trade_expiry_task.done():
+                            room.trade_expiry_task.cancel()
                     await self._broadcast_state(room, events=[])
                     return
 
                 if msg_type == "resume_room":
                     self._require_host(room, player_id)
+                    paused_dur = (
+                        time.time() - room.paused_at
+                        if room.paused and room.paused_at is not None
+                        else 0.0
+                    )
                     room.paused = False
+                    room.paused_at = None
+                    if (
+                        room.game is not None
+                        and room.game.active_trade_offer is not None
+                        and room.game.active_trade_offer.is_bot_offer
+                    ):
+                        offer = room.game.active_trade_offer
+                        if offer.expires_at is not None:
+                            offer.expires_at += paused_dur
+                            rem = max(0.02, offer.expires_at - time.time())
+                        else:
+                            rem = self.bot_trade_timeout_sec
+                        self.schedule_bot_trade_expiry(room, offer.id, rem)
                     await self._broadcast_state(room, events=[])
                     if room.game is not None:
                         self._ensure_bot_loop(room)
@@ -476,7 +516,10 @@ class RoomManager:
         if room.game is not None:
             raise ActionError("ALREADY_STARTED", "No puedes cambiar ajustes tras iniciar.")
         if "max_players" in data:
-            mp = int(data["max_players"])
+            try:
+                mp = int(data["max_players"])
+            except (TypeError, ValueError) as exc:
+                raise ActionError("INVALID_PAYLOAD", "Número de jugadores inválido.") from exc
             if mp not in (3, 4):
                 raise ActionError("INVALID_MAX_PLAYERS", "Solo 3 o 4 jugadores.")
             if mp == 3 and room.seats[3].is_occupied() and not room.seats[3].is_bot:
@@ -508,7 +551,10 @@ class RoomManager:
         self._require_host(room, player_id)
         if room.game is not None:
             raise ActionError("ALREADY_STARTED", "La partida ya comenzó.")
-        idx = int(data.get("seat_index", -1))
+        try:
+            idx = int(data.get("seat_index", -1))
+        except (TypeError, ValueError) as exc:
+            raise ActionError("INVALID_PAYLOAD", "Índice de asiento inválido.") from exc
         if not (0 <= idx < room.max_players):
             raise ActionError("INVALID_SEAT", "Asiento fuera de rango.")
         seat = room.seats[idx]
@@ -548,6 +594,7 @@ class RoomManager:
         room: Room,
         events: list[dict[str, Any]],
         exclude: set[str] | None = None,
+        _notify_dead: bool = True,
     ) -> None:
         dead: list[str] = []
         for pid, ws in list(room.sockets.items()):
@@ -557,8 +604,14 @@ class RoomManager:
                 await self._send_snapshot(room, pid, ws, events)
             except Exception:
                 dead.append(pid)
-        for pid in dead:
-            room.sockets.pop(pid, None)
+        if dead:
+            marked = False
+            for pid in dead:
+                room.sockets.pop(pid, None)
+                if self._mark_disconnected(room, pid):
+                    marked = True
+            if marked and _notify_dead:
+                await self._broadcast_state(room, events=[], _notify_dead=False)
 
     def _is_ai_controlled(self, room: Room, player_id: str) -> tuple[bool, str]:
         seat = room.seat_by_player_id(player_id)

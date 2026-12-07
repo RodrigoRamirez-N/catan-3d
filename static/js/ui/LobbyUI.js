@@ -50,8 +50,8 @@ export class LobbyUI {
               <div class="field">
                 <span class="field-label">Jugadores</span>
                 <select id="solo-players">
-                  <option value="3">3 Jugadores (2 Bots)</option>
-                  <option value="4" selected>4 Jugadores (3 Bots)</option>
+                  <option value="3">3 (2 Bots)</option>
+                  <option value="4" selected>4 (3 Bots)</option>
                 </select>
               </div>
               <div class="field">
