@@ -165,6 +165,30 @@ export class OceanAndSky {
         uniform vec3 uFoamCol;
         varying vec3 vWorldPos;
 
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i);
+          float b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0));
+          float d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        float fbm2(vec2 p) {
+          float v = 0.62 * vnoise(p);
+          p = mat2(0.8, 0.6, -0.6, 0.8) * p * 2.05 + vec2(17.1, 31.7);
+          v += 0.38 * vnoise(p);
+          return v;
+        }
+
         float sdHexagon(vec2 p, float r) {
           const vec3 k = vec3(-0.866025404, 0.5, 0.577350269);
           p = abs(p);
@@ -177,44 +201,53 @@ export class OceanAndSky {
           vec2 xz = vWorldPos.xz;
           float minDist = 100.0;
           for (int i = 0; i < 19; i++) {
-            // Pointy-top hex rotated by 90 deg for sdHexagon
             vec2 rel = xz - uHexCenters[i];
             float d = sdHexagon(vec2(rel.y, rel.x), uHexRadius * 0.88);
             minDist = min(minDist, d);
           }
 
-          // Animated wave normal perturbation for sparkling sun reflections
-          float n1 = sin(xz.x * 1.25 + uTime * 1.8) * cos(xz.y * 1.15 - uTime * 1.4);
-          float n2 = sin((xz.x * 0.7 - xz.y * 0.9) * 2.1 + uTime * 2.3);
-          vec3 N = normalize(vec3((n1 + n2) * 0.075, 1.0, (n1 - n2) * 0.075));
+          // Fast organic wave field (2-octave FBM + 3 non-orthogonal wave directions, analytic normal)
+          vec2 p1 = xz * 0.34 + vec2(uTime * 0.22, uTime * 0.14);
+          float hC = fbm2(p1);
+          float a1 = dot(xz, vec2(0.76, 0.65)) * 0.85 + uTime * 1.45;
+          float a2 = dot(xz, vec2(-0.52, 0.85)) * 1.18 - uTime * 1.15;
+          float a3 = dot(xz, vec2(0.92, -0.39)) * 0.62 + uTime * 0.92;
+          vec2 grad =
+            vec2(0.76, 0.65) * cos(a1) * 0.065 +
+            vec2(-0.52, 0.85) * cos(a2) * 0.055 +
+            vec2(0.92, -0.39) * cos(a3) * 0.05 +
+            vec2(hC - 0.5, fbm2(p1 + vec2(4.2, 1.7)) - 0.5) * 0.24;
+          vec3 N = normalize(vec3(grad.x, 1.0, grad.y));
 
-          // Depth color gradient from turquoise shallows to deep sapphire sea
-          float shallowMask = 1.0 - smoothstep(0.0, 3.6, minDist);
-          float radialDeep = smoothstep(8.0, 44.0, length(xz));
+          // Depth color gradient from turquoise shallows to deep twilight sapphire sea
+          float shallowMask = 1.0 - smoothstep(0.0, 3.8, minDist);
+          float radialDeep = smoothstep(9.0, 46.0, length(xz));
           vec3 col = mix(uMidCol, uDeepCol, radialDeep);
-          col = mix(col, uShallowCol, shallowMask * 0.85);
+          col = mix(col, uShallowCol, shallowMask * 0.88);
 
-          // Animated turquoise wave crest shimmer
-          col += vec3(0.04, 0.12, 0.14) * max(n1, 0.0) * (1.0 - radialDeep * 0.7);
+          // Organic subtle sunlit turquoise swells
+          col += vec3(0.04, 0.13, 0.16) * smoothstep(0.45, 0.82, hC) * (1.0 - radialDeep * 0.65);
 
-          // Coastal lapping white foam bands hugging the exact 19-hex shoreline
-          float ripple = sin(minDist * 5.8 - uTime * 2.7 + n1 * 1.6);
-          float innerFoam = smoothstep(0.55, 0.0, minDist) * 0.9;
-          float bandFoam = smoothstep(0.45, 0.92, ripple) * smoothstep(1.9, 0.05, minDist) * 0.65;
+          // Coastal lapping white foam hugging the exact 19-hex shoreline
+          float ripple = sin(minDist * 5.6 - uTime * 2.6 + hC * 4.2);
+          float innerFoam = smoothstep(0.52, 0.0, minDist) * 0.92;
+          float bandFoam = smoothstep(0.48, 0.94, ripple) * smoothstep(1.85, 0.05, minDist) * 0.68;
           float foam = clamp(innerFoam + bandFoam, 0.0, 1.0);
-          col = mix(col, uFoamCol, foam * 0.78);
+          col = mix(col, uFoamCol, foam * 0.82);
 
-          // Golden-hour specular highlights
+          // Golden-hour sparkling specular sun path & cool horizon Fresnel
           vec3 V = normalize(cameraPosition - vWorldPos);
           vec3 H = normalize(uSunDir + V);
-          float spec = pow(max(dot(N, H), 0.0), 68.0);
-          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-          col += vec3(1.0, 0.82, 0.52) * spec * 0.9;
-          col += vec3(0.28, 0.42, 0.62) * fresnel * 0.25;
+          float spec = pow(max(dot(N, H), 0.0), 84.0);
+          float broadSpec = pow(max(dot(N, H), 0.0), 16.0);
+          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+          col += vec3(1.0, 0.86, 0.56) * spec * 1.15;
+          col += vec3(0.85, 0.56, 0.32) * broadSpec * 0.16;
+          col += vec3(0.24, 0.38, 0.60) * fresnel * 0.28;
 
-          // Subtle horizon atmospheric blend
+          // Smooth horizon atmospheric blend
           float fogFactor = smoothstep(26.0, 68.0, length(xz));
-          col = mix(col, vec3(0.11, 0.18, 0.30), fogFactor * 0.85);
+          col = mix(col, vec3(0.09, 0.15, 0.27), fogFactor * 0.9);
 
           gl_FragColor = vec4(col, 1.0);
         }
@@ -376,16 +409,19 @@ export class OceanAndSky {
       mast.castShadow = true;
       boat.add(mast);
 
-      // Painted crisp emblem sail (double-sided so legible from any camera angle!)
+      // Painted crisp emblem sail (double-sided & gently illuminated so legible from any angle!)
       const sailTex = createSailTexture(harbor.kind);
       const sailMat = new THREE.MeshStandardMaterial({
         map: sailTex,
-        roughness: 0.65,
+        emissiveMap: sailTex,
+        emissive: new THREE.Color('#fff5e0'),
+        emissiveIntensity: 0.24,
+        roughness: 0.62,
         metalness: 0.04,
         side: THREE.DoubleSide,
       });
-      const sail = new THREE.Mesh(new THREE.PlaneGeometry(1.06, 1.02), sailMat);
-      sail.position.set(0, 1.02, 0.06);
+      const sail = new THREE.Mesh(new THREE.PlaneGeometry(1.12, 1.06), sailMat);
+      sail.position.set(0, 1.04, 0.06);
       sail.castShadow = true;
       boat.add(sail);
 

@@ -19,6 +19,37 @@ const RESOURCE_META = {
   ore:   { color: '#8ac8ff', label: 'Mineral',  icon: '⛏' },
 };
 
+function createSoftBeamMaterial(colorHex) {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uOpacity: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec2 vUv;
+      void main() {
+        float fadeTop = pow(1.0 - vUv.y, 1.85);
+        float fadeBot = smoothstep(0.0, 0.12, vUv.y);
+        float a = fadeTop * fadeBot * uOpacity;
+        gl_FragColor = vec4(uColor, a);
+      }
+    `,
+  });
+}
+
 export class AnimationQueue {
   constructor(sceneCtrl, piecesCtrl, diceCtrl, audioCtrl, hudCallbacks = {}) {
     this.sceneCtrl = sceneCtrl;
@@ -182,20 +213,14 @@ export class AnimationQueue {
       const hx = this.sceneCtrl.boardData.hexes[hid];
       const center = this.sceneCtrl.worldPos(hx.x, hx.z, 0.48);
 
-      // Vertical translucent golden aura pillar
-      const pillarMat = new THREE.MeshBasicMaterial({
-        color: '#ffdf78',
-        transparent: true,
-        opacity: 0.42,
-        blending: THREE.AdditiveBlending,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
+      // Vertical soft-fading golden aura pillar (no hard top edge!)
+      const pillarMat = createSoftBeamMaterial('#ffdf78');
       const pillar = new THREE.Mesh(
-        new THREE.CylinderGeometry(WORLD_SCALE * 0.42, WORLD_SCALE * 0.74, 4.2, 6, 1, true),
+        new THREE.CylinderGeometry(WORLD_SCALE * 0.56, WORLD_SCALE * 0.88, 3.6, 6, 1, true),
         pillarMat
       );
-      pillar.position.set(center.x, 2.35, center.z);
+      pillar.rotation.y = Math.PI / 6;
+      pillar.position.set(center.x, 2.05, center.z);
       this.fxGroup.add(pillar);
 
       this.effects.push({
@@ -213,8 +238,8 @@ export class AnimationQueue {
           if (entry.tokenFaceMat) {
             entry.tokenFaceMat.emissiveIntensity = lift * 0.7;
           }
-          pillarMat.opacity = lift * 0.32;
-          pillar.scale.set(1 + u * 0.25, 0.7 + lift * 0.55, 1 + u * 0.25);
+          pillarMat.uniforms.uOpacity.value = lift * 0.58;
+          pillar.scale.set(1 + u * 0.12, 0.75 + lift * 0.45, 1 + u * 0.12);
         },
         cleanup: () => {
           entry.group.position.y = entry.baseY;
@@ -386,15 +411,8 @@ export class AnimationQueue {
     const pos = mesh.position.clone();
     const dur = 0.92 / speed;
 
-    const beamMat = new THREE.MeshBasicMaterial({
-      color: '#ffdf78',
-      transparent: true,
-      opacity: 0.65,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.68, 5.2, 16, 1, true), beamMat);
+    const beamMat = createSoftBeamMaterial('#ffdf78');
+    const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.72, 5.2, 16, 1, true), beamMat);
     beam.position.set(pos.x, pos.y + 2.6, pos.z);
     this.fxGroup.add(beam);
 
@@ -419,7 +437,7 @@ export class AnimationQueue {
       update: (u) => {
         const rise = 1 - Math.pow(1 - Math.min(1, u * 1.25), 3);
         mesh.scale.set(0.65 + 0.35 * rise, Math.max(0.05, rise), 0.65 + 0.35 * rise);
-        beamMat.opacity = Math.sin(u * Math.PI) * 0.62;
+        beamMat.uniforms.uOpacity.value = Math.sin(u * Math.PI) * 0.85;
         beam.rotation.y = u * 4.0;
         rune.rotation.z = -u * 5.0;
         runeMat.opacity = Math.sin(u * Math.PI) * 0.95;

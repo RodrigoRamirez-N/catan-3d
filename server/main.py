@@ -7,11 +7,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from server.engine.board import generate_board
 from server.engine.models import ActionError
 from server.rooms import RoomManager
 
@@ -61,6 +62,14 @@ def create_app(
         if not idx.exists():
             return {"status": "ok", "app": "Catán 3D"}
         return FileResponse(str(idx))
+
+    @app.get("/favicon.ico")
+    async def favicon():
+        return Response(status_code=204)
+
+    @app.get("/api/preview-board")
+    async def api_preview_board():
+        return generate_board("classic", "classic", seed=1).to_dict()
 
     @app.post("/api/rooms")
     async def api_create_room(req: CreateRoomRequest):

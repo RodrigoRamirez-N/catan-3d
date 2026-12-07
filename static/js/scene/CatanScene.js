@@ -308,6 +308,7 @@ export class CatanScene {
   _startLoop() {
     const tick = () => {
       this._raf = requestAnimationFrame(tick);
+      if (document.hidden) return;
       const dt = Math.min(this.clock.getDelta(), 0.05);
       const elapsed = this.clock.elapsedTime;
 
