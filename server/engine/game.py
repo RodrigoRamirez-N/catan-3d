@@ -22,6 +22,7 @@ from server.engine.longest_road import (
 )
 from server.engine.models import (
     ActionError,
+    CounterOffer,
     DevCard,
     GameEvent,
     PlayerState,
@@ -87,6 +88,7 @@ class CatanGame:
 
         self.robber_hex: int = self.board.desert_hex_id
         self.robber_return_phase: str = "MAIN"
+        self.road_building_return_phase: str = "MAIN"
         self.pending_discards: dict[str, int] = {}
         self.steal_candidates: list[str] = []
 
@@ -616,3 +618,500 @@ class CatanGame:
         # Official Almanac: if next player reached >=10 VP off-turn (e.g. via Longest Road split),
         # they win immediately upon the start of their own turn!
         self._check_active_victory()
+
+    # ------------------------------------------------------------------
+    # Robber Flow: Simultaneous Discard, Move Robber, Steal Card
+    # ------------------------------------------------------------------
+    def discard_cards(self, player_id: str, cards: dict[str, int]) -> None:
+        if self.phase != "DISCARD":
+            raise ActionError("INVALID_PHASE", "No es momento de descartar cartas.")
+        if player_id not in self.pending_discards:
+            raise ActionError("NO_DISCARD_NEEDED", "No necesitas descartar cartas.")
+
+        required = self.pending_discards[player_id]
+        player = self.players_by_id[player_id]
+        clean = self._validate_resource_bundle(cards, allow_empty=False)
+        if sum(clean.values()) != required:
+            raise ActionError(
+                "WRONG_DISCARD_COUNT",
+                f"Debes descartar exactamente {required} cartas.",
+            )
+        if not player.has_resources(clean):
+            raise ActionError("INSUFFICIENT_RESOURCES", "No tienes esas cartas.")
+
+        for res, amt in clean.items():
+            player.resources[res] -= amt
+            self.bank[res] += amt
+        del self.pending_discards[player_id]
+        self._emit(
+            "robber_discarded",
+            {"player_id": player_id, "count": required},
+        )
+        if not self.pending_discards:
+            self.phase = "MOVE_ROBBER"
+
+    def move_robber(self, player_id: str, hex_id: int) -> None:
+        self._require_turn(player_id, ("MOVE_ROBBER",))
+        if not (0 <= hex_id < len(self.board.hexes)):
+            raise ActionError("INVALID_HEX", "Hexágono fuera de rango.")
+        if hex_id == self.robber_hex:
+            raise ActionError(
+                "SAME_ROBBER_HEX",
+                "Debes mover al Ladrón a un hexágono distinto al actual.",
+            )
+
+        prev_hex = self.robber_hex
+        self.robber_hex = hex_id
+        self._emit(
+            "robber_moved",
+            {"player_id": player_id, "from_hex": prev_hex, "to_hex": hex_id},
+        )
+
+        # Find adjacent opponents with >= 1 resource card
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for vid in self.board.hexes[hex_id].vertices:
+            owner_info = self.vertex_owners.get(vid)
+            if owner_info is None:
+                continue
+            opp_id = owner_info[0]
+            if opp_id == player_id or opp_id in seen:
+                continue
+            if self.players_by_id[opp_id].resource_total > 0:
+                candidates.append(opp_id)
+                seen.add(opp_id)
+
+        if candidates:
+            self.steal_candidates = candidates
+            self.phase = "STEAL"
+        else:
+            self.steal_candidates = []
+            self.phase = self.robber_return_phase
+
+    def steal_card(self, player_id: str, victim_id: str) -> None:
+        thief = self._require_turn(player_id, ("STEAL",))
+        if victim_id not in self.steal_candidates:
+            raise ActionError(
+                "INVALID_VICTIM",
+                "Debes elegir un rival adyacente al Ladrón que tenga cartas.",
+            )
+        victim = self.players_by_id[victim_id]
+        bag = [r for r, cnt in victim.resources.items() for _ in range(cnt)]
+        if not bag:
+            raise ActionError("VICTIM_EMPTY", "Ese jugador no tiene cartas.")
+
+        stolen = self.rng.choice(bag)
+        victim.resources[stolen] -= 1
+        thief.resources[stolen] += 1
+        self.steal_candidates = []
+        self._emit(
+            "resource_stolen",
+            {"thief_id": player_id, "victim_id": victim_id},
+        )
+        self.phase = self.robber_return_phase
+
+    # ------------------------------------------------------------------
+    # Development Cards (Playable in PRE_ROLL or MAIN, max 1/turn, locked same turn)
+    # ------------------------------------------------------------------
+    def _find_playable_dev_card(self, player: PlayerState, kind: str) -> DevCard:
+        if self.dev_card_played_this_turn:
+            raise ActionError(
+                "DEV_LIMIT_REACHED",
+                "Solo puedes jugar una carta de desarrollo por turno.",
+            )
+        for card in player.dev_cards:
+            if card.kind == kind and card.bought_turn < self.turn_number:
+                return card
+        has_new = any(c.kind == kind for c in player.dev_cards)
+        if has_new:
+            raise ActionError(
+                "DEV_BOUGHT_THIS_TURN",
+                "No puedes jugar una carta de desarrollo el mismo turno en que la compraste.",
+            )
+        raise ActionError("NO_DEV_CARD", "No tienes esa carta de desarrollo disponible.")
+
+    def _consume_dev_card(self, player: PlayerState, card: DevCard) -> None:
+        player.dev_cards.remove(card)
+        self.dev_card_played_this_turn = True
+
+    def _recompute_largest_army(self, player: PlayerState) -> None:
+        if player.played_knights < 3:
+            return
+        if self.largest_army_holder is None or player.played_knights > self.largest_army_size:
+            old_holder = self.largest_army_holder
+            self.largest_army_holder = player.id
+            self.largest_army_size = player.played_knights
+            if old_holder != player.id:
+                self._emit(
+                    "award_changed",
+                    {
+                        "award": "largest_army",
+                        "previous_holder": old_holder,
+                        "new_holder": player.id,
+                        "size": player.played_knights,
+                    },
+                )
+
+    def play_knight(self, player_id: str) -> None:
+        player = self._require_turn(player_id, ("PRE_ROLL", "MAIN"))
+        card = self._find_playable_dev_card(player, "knight")
+        prev_phase = self.phase
+        self._consume_dev_card(player, card)
+        player.played_knights += 1
+        self._emit(
+            "dev_card_played",
+            {"player_id": player_id, "kind": "knight", "knights_played": player.played_knights},
+        )
+        self._recompute_largest_army(player)
+        if self._check_active_victory():
+            return
+        self.robber_return_phase = prev_phase
+        self.phase = "MOVE_ROBBER"
+
+    def play_road_building(self, player_id: str) -> None:
+        player = self._require_turn(player_id, ("PRE_ROLL", "MAIN"))
+        card = self._find_playable_dev_card(player, "road_building")
+        if player.roads_left <= 0 or not self.legal_road_edges(player_id):
+            raise ActionError(
+                "NO_LEGAL_ROADS",
+                "No tienes caminos o aristas válidas para usar Construcción de Carreteras.",
+            )
+        prev_phase = self.phase
+        self._consume_dev_card(player, card)
+        self.road_building_return_phase = prev_phase
+        self.free_roads_remaining = min(2, player.roads_left)
+        self.phase = "ROAD_BUILDING"
+        self._emit(
+            "dev_card_played",
+            {
+                "player_id": player_id,
+                "kind": "road_building",
+                "free_roads": self.free_roads_remaining,
+            },
+        )
+
+    def place_free_road(self, player_id: str, edge_id: int) -> None:
+        player = self._require_turn(player_id, ("ROAD_BUILDING",))
+        if edge_id not in self.legal_road_edges(player_id):
+            raise ActionError("ILLEGAL_ROAD", "No puedes construir un camino ahí.")
+        self.edge_owners[edge_id] = player_id
+        player.roads_left -= 1
+        self.free_roads_remaining -= 1
+        self._emit(
+            "road_built",
+            {"player_id": player_id, "edge_id": edge_id, "setup": False, "free": True},
+        )
+        self._recompute_longest_road()
+        if self._check_active_victory():
+            return
+        if (
+            self.free_roads_remaining <= 0
+            or player.roads_left <= 0
+            or not self.legal_road_edges(player_id)
+        ):
+            self.free_roads_remaining = 0
+            self.phase = self.road_building_return_phase
+
+    def play_year_of_plenty(self, player_id: str, res1: str, res2: str) -> None:
+        player = self._require_turn(player_id, ("PRE_ROLL", "MAIN"))
+        card = self._find_playable_dev_card(player, "year_of_plenty")
+        if res1 not in RESOURCES or res2 not in RESOURCES:
+            raise ActionError("INVALID_RESOURCE", "Recurso inválido.")
+        needed: dict[str, int] = {}
+        needed[res1] = needed.get(res1, 0) + 1
+        needed[res2] = needed.get(res2, 0) + 1
+        for res, amt in needed.items():
+            if self.bank[res] < amt:
+                raise ActionError(
+                    "BANK_EMPTY",
+                    f"La banca no tiene suficientes cartas de {res}.",
+                )
+        self._consume_dev_card(player, card)
+        for res, amt in needed.items():
+            self.bank[res] -= amt
+            player.resources[res] += amt
+        self._emit(
+            "dev_card_played",
+            {"player_id": player_id, "kind": "year_of_plenty", "resources": [res1, res2]},
+        )
+
+    def play_monopoly(self, player_id: str, resource: str) -> None:
+        player = self._require_turn(player_id, ("PRE_ROLL", "MAIN"))
+        card = self._find_playable_dev_card(player, "monopoly")
+        if resource not in RESOURCES:
+            raise ActionError("INVALID_RESOURCE", "Recurso inválido.")
+        self._consume_dev_card(player, card)
+        total_stolen = 0
+        from_players: dict[str, int] = {}
+        for other in self.players:
+            if other.id == player_id:
+                continue
+            amt = other.resources[resource]
+            if amt > 0:
+                other.resources[resource] = 0
+                player.resources[resource] += amt
+                total_stolen += amt
+                from_players[other.id] = amt
+        self._emit(
+            "dev_card_played",
+            {
+                "player_id": player_id,
+                "kind": "monopoly",
+                "resource": resource,
+                "total_stolen": total_stolen,
+                "from_players": from_players,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Maritime / Bank Trade & Player-to-Player Trade
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_resource_bundle(
+        bundle: dict[str, int], allow_empty: bool = False
+    ) -> dict[str, int]:
+        if not isinstance(bundle, dict):
+            raise ActionError("INVALID_BUNDLE", "Formato de recursos inválido.")
+        clean: dict[str, int] = {}
+        for res, raw_amt in bundle.items():
+            if res not in RESOURCES:
+                raise ActionError("INVALID_RESOURCE", f"Recurso inválido: {res}.")
+            if not isinstance(raw_amt, int) or isinstance(raw_amt, bool) or raw_amt < 0:
+                raise ActionError("INVALID_AMOUNT", "Cantidad inválida.")
+            if raw_amt > 0:
+                clean[res] = raw_amt
+        if not allow_empty and not clean:
+            raise ActionError("EMPTY_BUNDLE", "Debes especificar al menos una carta.")
+        return clean
+
+    def bank_trade(
+        self,
+        player_id: str,
+        give_resource: str,
+        receive_resource: str,
+        count: int = 1,
+    ) -> None:
+        player = self._require_turn(player_id, ("MAIN",))
+        if give_resource not in RESOURCES or receive_resource not in RESOURCES:
+            raise ActionError("INVALID_RESOURCE", "Recurso inválido.")
+        if give_resource == receive_resource:
+            raise ActionError(
+                "SAME_RESOURCE", "No puedes intercambiar un recurso por sí mismo."
+            )
+        if not isinstance(count, int) or count < 1:
+            raise ActionError("INVALID_AMOUNT", "Cantidad de intercambio inválida.")
+        rate = self.player_maritime_rates(player_id)[give_resource]
+        total_give = rate * count
+        if player.resources[give_resource] < total_give:
+            raise ActionError(
+                "INSUFFICIENT_RESOURCES",
+                f"Necesitas {total_give} cartas de {give_resource} ({rate}:1).",
+            )
+        if self.bank[receive_resource] < count:
+            raise ActionError(
+                "BANK_EMPTY",
+                f"La banca no tiene {count} cartas de {receive_resource}.",
+            )
+        player.resources[give_resource] -= total_give
+        self.bank[give_resource] += total_give
+        self.bank[receive_resource] -= count
+        player.resources[receive_resource] += count
+        self._invalidate_trade_if_unaffordable()
+        self._emit(
+            "bank_trade",
+            {
+                "player_id": player_id,
+                "give_resource": give_resource,
+                "give_amount": total_give,
+                "receive_resource": receive_resource,
+                "receive_amount": count,
+                "rate": rate,
+            },
+        )
+
+    def propose_trade(
+        self,
+        player_id: str,
+        give: dict[str, int],
+        want: dict[str, int],
+        target_ids: list[str] | None = None,
+        expires_at: float | None = None,
+        is_bot_offer: bool = False,
+    ) -> TradeOffer:
+        player = self._require_turn(player_id, ("MAIN",))
+        if self.active_trade_offer is not None:
+            raise ActionError(
+                "TRADE_ALREADY_OPEN",
+                "Ya tienes una oferta de comercio abierta; cancélala primero.",
+            )
+        clean_give = self._validate_resource_bundle(give, allow_empty=False)
+        clean_want = self._validate_resource_bundle(want, allow_empty=False)
+        if set(clean_give.keys()) & set(clean_want.keys()):
+            raise ActionError(
+                "OVERLAPPING_TRADE",
+                "No puedes ofrecer y pedir el mismo recurso en un intercambio.",
+            )
+        if not player.has_resources(clean_give):
+            raise ActionError(
+                "INSUFFICIENT_RESOURCES",
+                "No tienes las cartas que ofreces.",
+            )
+        clean_targets: list[str] | None = None
+        if target_ids is not None:
+            clean_targets = [
+                tid
+                for tid in target_ids
+                if tid in self.players_by_id and tid != player_id
+            ]
+            if not clean_targets:
+                raise ActionError("INVALID_TARGETS", "Debes elegir al menos un rival.")
+
+        self._trade_counter += 1
+        offer = TradeOffer(
+            id=f"trade_{self._trade_counter}",
+            proposer_id=player_id,
+            give=clean_give,
+            want=clean_want,
+            target_ids=clean_targets,
+            expires_at=expires_at,
+            is_bot_offer=is_bot_offer,
+        )
+        self.active_trade_offer = offer
+        self._emit(
+            "trade_proposed",
+            {
+                "offer_id": offer.id,
+                "proposer_id": player_id,
+                "give": dict(clean_give),
+                "want": dict(clean_want),
+                "target_ids": clean_targets,
+                "expires_at": expires_at,
+                "is_bot_offer": is_bot_offer,
+            },
+        )
+        return offer
+
+    def respond_trade(
+        self,
+        player_id: str,
+        offer_id: str,
+        action: str,
+        counter_give: dict[str, int] | None = None,
+        counter_want: dict[str, int] | None = None,
+    ) -> None:
+        if self.phase != "MAIN" or self.active_trade_offer is None:
+            raise ActionError("NO_ACTIVE_TRADE", "No hay ninguna oferta abierta.")
+        offer = self.active_trade_offer
+        if offer.id != offer_id:
+            raise ActionError("STALE_TRADE", "Esa oferta ya expiró o cambió.")
+        if player_id not in self.players_by_id or player_id == offer.proposer_id:
+            raise ActionError("INVALID_RESPONDER", "No puedes responder a tu propia oferta.")
+        if offer.target_ids is not None and player_id not in offer.target_ids:
+            raise ActionError("NOT_TARGETED", "Esta oferta no está dirigida a ti.")
+
+        responder = self.players_by_id[player_id]
+        if action == "accept":
+            if not responder.has_resources(offer.want):
+                raise ActionError(
+                    "INSUFFICIENT_RESOURCES",
+                    "No tienes las cartas necesarias para aceptar esta oferta.",
+                )
+            offer.responses[player_id] = "accept"
+            offer.counteroffers.pop(player_id, None)
+        elif action == "reject":
+            offer.responses[player_id] = "reject"
+            offer.counteroffers.pop(player_id, None)
+        elif action == "counter":
+            c_give = self._validate_resource_bundle(counter_give or {}, allow_empty=False)
+            c_want = self._validate_resource_bundle(counter_want or {}, allow_empty=False)
+            if set(c_give.keys()) & set(c_want.keys()):
+                raise ActionError(
+                    "OVERLAPPING_TRADE",
+                    "No puedes ofrecer y pedir el mismo recurso en una contraoferta.",
+                )
+            if not responder.has_resources(c_give):
+                raise ActionError(
+                    "INSUFFICIENT_RESOURCES",
+                    "No tienes las cartas de tu contraoferta.",
+                )
+            # Privacy rule: do NOT validate whether proposer holds c_want!
+            offer.responses[player_id] = "counter"
+            offer.counteroffers[player_id] = CounterOffer(
+                player_id=player_id, give=c_give, want=c_want
+            )
+        else:
+            raise ActionError("INVALID_ACTION", f"Respuesta inválida: {action}")
+
+        self._emit(
+            "trade_responded",
+            {"offer_id": offer.id, "player_id": player_id, "action": action},
+        )
+
+    def confirm_trade(
+        self,
+        player_id: str,
+        offer_id: str,
+        partner_id: str,
+        use_counter: bool = False,
+    ) -> None:
+        proposer = self._require_turn(player_id, ("MAIN",))
+        if self.active_trade_offer is None or self.active_trade_offer.id != offer_id:
+            raise ActionError("NO_ACTIVE_TRADE", "No hay oferta activa con ese ID.")
+        offer = self.active_trade_offer
+        if offer.proposer_id != player_id:
+            raise ActionError("NOT_PROPOSER", "Solo quien propuso puede confirmar.")
+        if partner_id not in self.players_by_id or partner_id == player_id:
+            raise ActionError("INVALID_PARTNER", "Socio de intercambio inválido.")
+        partner = self.players_by_id[partner_id]
+
+        if use_counter:
+            co = offer.counteroffers.get(partner_id)
+            if co is None:
+                raise ActionError("NO_COUNTEROFFER", "Ese jugador no envió contraoferta.")
+            proposer_gives = co.want
+            partner_gives = co.give
+        else:
+            if offer.responses.get(partner_id) != "accept":
+                raise ActionError(
+                    "PARTNER_NOT_ACCEPTED", "Ese jugador no ha aceptado tu oferta."
+                )
+            proposer_gives = offer.give
+            partner_gives = offer.want
+
+        if not proposer.has_resources(proposer_gives):
+            raise ActionError(
+                "INSUFFICIENT_RESOURCES", "No tienes las cartas necesarias para cerrar el trato."
+            )
+        if not partner.has_resources(partner_gives):
+            raise ActionError(
+                "PARTNER_INSUFFICIENT_RESOURCES",
+                "El otro jugador ya no tiene las cartas prometidas.",
+            )
+
+        for res, amt in proposer_gives.items():
+            proposer.resources[res] -= amt
+            partner.resources[res] += amt
+        for res, amt in partner_gives.items():
+            partner.resources[res] -= amt
+            proposer.resources[res] += amt
+
+        self.active_trade_offer = None
+        self._emit(
+            "trade_completed",
+            {
+                "offer_id": offer_id,
+                "proposer_id": player_id,
+                "partner_id": partner_id,
+                "proposer_gives": dict(proposer_gives),
+                "partner_gives": dict(partner_gives),
+            },
+        )
+
+    def cancel_trade(self, player_id: str, reason: str = "cancelled") -> None:
+        if self.active_trade_offer is None:
+            return
+        if self.active_trade_offer.proposer_id != player_id:
+            raise ActionError("NOT_PROPOSER", "Solo quien propuso puede cancelar la oferta.")
+        offer_id = self.active_trade_offer.id
+        self.active_trade_offer = None
+        self._emit("trade_cancelled", {"offer_id": offer_id, "reason": reason})
