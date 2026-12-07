@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Catán 3D — Edición Coleccionista</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three/three.module.min.js",
+        "three/addons/": "/static/vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Full-viewport 3D WebGL Diorama Canvas -->
+  <div id="canvas-wrap">
+    <canvas id="catan-canvas"></canvas>
+    <div id="floating-labels"></div>
+  </div>
+
+  <!-- Lobby Overlay (Solo 1-Click & Multiplayer Rooms) -->
+  <div id="lobby-overlay" class="overlay-backdrop"></div>
+
+  <!-- In-Game HUD Layer -->
+  <div id="hud-root" class="hud-root hidden">
+    <header id="hud-top" class="hud-top"></header>
+    <div id="paused-banner" class="paused-banner hidden"></div>
+    <div id="award-banner" class="award-banner hidden"></div>
+    <aside id="floating-trades" class="floating-trades"></aside>
+    <aside id="hud-log-drawer" class="hud-log-drawer collapsed"></aside>
+    <footer id="hud-bottom" class="hud-bottom"></footer>
+  </div>
+
+  <!-- Action Modals (Trade, Discard, Steal, Dev Card Pickers, Costs, Victory) -->
+  <div id="modal-root" class="modal-root hidden"></div>
+
+  <!-- Toast Stack for Errors & Quick Feedback -->
+  <div id="toast-root" class="toast-root"></div>
+
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,357 @@
+/**
+ * Main Three.js WebGL scene controller: ACESFilmic renderer, UnrealBloomPass,
+ * golden-hour + twilight-rim cinematic lighting, smooth OrbitControls + presets,
+ * Epic/Balanced quality toggle, raycaster picking, and 60fps loop.
+ */
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+import { OceanAndSky } from './OceanAndSky.js';
+import { buildHexTile } from './HexBuilder.js';
+
+export const WORLD_SCALE = 2.35;
+
+export class CatanScene {
+  constructor(canvas, callbacks = {}) {
+    this.canvas = canvas;
+    this.callbacks = callbacks; // { onTargetClick, onTargetHover }
+    this.quality = 'epic'; // 'epic' | 'balanced'
+
+    this.scene = new THREE.Scene();
+    this.scene.fog = new THREE.FogExp2('#132038', 0.0115);
+
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.camera = new THREE.PerspectiveCamera(44, w / h, 0.2, 220);
+    this.camera.position.set(0, 18.5, 19.5);
+
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.setSize(w, h);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+
+    // Post-processing: RenderPass -> selective UnrealBloomPass -> OutputPass
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.48, 0.82);
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
+
+    // Smooth collector's tabletop OrbitControls
+    this.controls = new OrbitControls(this.camera, canvas);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.075;
+    this.controls.target.set(0, 0.25, 0);
+    this.controls.minDistance = 8.5;
+    this.controls.maxDistance = 36;
+    this.controls.minPolarAngle = 0.16;
+    this.controls.maxPolarAngle = Math.PI * 0.445;
+
+    this._setupLights();
+
+    this.boardGroup = new THREE.Group();
+    this.scene.add(this.boardGroup);
+    this.oceanAndSky = null;
+    this.hexEntries = new Map();
+    this.boardData = null;
+
+    // Plug-in controllers wired in Task 8 (PiecesBuilder, Dice3D, AnimationQueue)
+    this.piecesCtrl = null;
+    this.diceCtrl = null;
+    this.animQueue = null;
+
+    // Camera preset lerping
+    this._camLerp = null;
+    this._celebrating = false;
+
+    // Picking & touch distinction (drag vs tap)
+    this.raycaster = new THREE.Raycaster();
+    this.pointer = new THREE.Vector2();
+    this._downPos = null;
+    this._bindEvents();
+
+    this.clock = new THREE.Clock();
+    this._raf = null;
+    this._startLoop();
+  }
+
+  _setupLights() {
+    // Twilight sky + warm ground bounce fill
+    const hemi = new THREE.HemisphereLight('#9bc3ff', '#4b3320', 0.92);
+    this.scene.add(hemi);
+
+    // Golden-hour epic directional sun casting soft miniature shadows
+    this.sunLight = new THREE.DirectionalLight('#ffdfa6', 2.6);
+    this.sunLight.position.set(16, 22, -14);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.camera.near = 2;
+    this.sunLight.shadow.camera.far = 60;
+    const d = 15.5;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.bias = -0.0005;
+    this.scene.add(this.sunLight);
+
+    // Cool sapphire epic rim light carving crisp silhouettes on peaks & castles
+    const rim = new THREE.DirectionalLight('#6da8ff', 1.15);
+    rim.position.set(-15, 9, 16);
+    this.scene.add(rim);
+
+    // Subtle warm tabletop centerpiece glow
+    const centerGlow = new THREE.PointLight('#ffbb66', 0.65, 22);
+    centerGlow.position.set(0, 5.5, 0);
+    this.scene.add(centerGlow);
+  }
+
+  attachControllers(piecesCtrl, diceCtrl, animQueue) {
+    this.piecesCtrl = piecesCtrl;
+    this.diceCtrl = diceCtrl;
+    this.animQueue = animQueue;
+  }
+
+  worldPos(x, z, y = 0.42) {
+    return new THREE.Vector3(x * WORLD_SCALE, y, z * WORLD_SCALE);
+  }
+
+  projectToScreen(vec3) {
+    const p = vec3.clone().project(this.camera);
+    return {
+      x: (p.x * 0.5 + 0.5) * window.innerWidth,
+      y: (-p.y * 0.5 + 0.5) * window.innerHeight,
+      visible: p.z < 1,
+    };
+  }
+
+  loadBoard(boardData) {
+    // Clear prior board cleanly
+    while (this.boardGroup.children.length > 0) {
+      this.boardGroup.remove(this.boardGroup.children[0]);
+    }
+    if (this.oceanAndSky) {
+      this.oceanAndSky.dispose();
+      this.oceanAndSky = null;
+    }
+    this.hexEntries.clear();
+    this.boardData = boardData;
+
+    this.oceanAndSky = new OceanAndSky(this.scene, boardData, WORLD_SCALE);
+
+    for (const hx of boardData.hexes) {
+      const entry = buildHexTile(hx, WORLD_SCALE);
+      this.boardGroup.add(entry.group);
+      this.hexEntries.set(hx.id, entry);
+    }
+
+    if (this.piecesCtrl) {
+      this.piecesCtrl.initForBoard(boardData);
+    }
+  }
+
+  syncState(gameView) {
+    if (!gameView || !gameView.board) return;
+    if (!this.boardData || this._boardChanged(gameView.board)) {
+      this.loadBoard(gameView.board);
+    }
+    for (const [hid, entry] of this.hexEntries.entries()) {
+      entry.setRobberBlocked(hid === gameView.robber_hex);
+    }
+    if (this.piecesCtrl) {
+      this.piecesCtrl.syncPieces(gameView);
+    }
+  }
+
+  _boardChanged(newBoard) {
+    if (!this.boardData) return true;
+    for (let i = 0; i < 19; i++) {
+      const a = this.boardData.hexes[i];
+      const b = newBoard.hexes[i];
+      if (!a || !b || a.terrain !== b.terrain || a.number !== b.number) return true;
+    }
+    return false;
+  }
+
+  getHexEntry(hexId) {
+    return this.hexEntries.get(hexId) || null;
+  }
+
+  setQuality(mode) {
+    this.quality = mode === 'balanced' ? 'balanced' : 'epic';
+    const pr = this.quality === 'epic' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    this.renderer.setPixelRatio(pr);
+    this.bloomPass.enabled = this.quality === 'epic';
+    const s = this.quality === 'epic' ? 2048 : 1024;
+    if (this.sunLight.shadow.mapSize.x !== s) {
+      this.sunLight.shadow.mapSize.set(s, s);
+      if (this.sunLight.shadow.map) {
+        this.sunLight.shadow.map.dispose();
+        this.sunLight.shadow.map = null;
+      }
+    }
+    this._onResize();
+  }
+
+  setCameraPreset(preset) {
+    this._celebrating = false;
+    let pos, tgt;
+    if (preset === 'top') {
+      pos = new THREE.Vector3(0, 26.5, 3.2);
+      tgt = new THREE.Vector3(0, 0.25, 0);
+    } else if (preset === 'iso') {
+      pos = new THREE.Vector3(14.5, 16.0, 15.5);
+      tgt = new THREE.Vector3(0, 0.25, 0);
+    } else {
+      pos = new THREE.Vector3(0, 18.5, 19.5);
+      tgt = new THREE.Vector3(0, 0.25, 0);
+    }
+    this._camLerp = {
+      startPos: this.camera.position.clone(),
+      endPos: pos,
+      startTgt: this.controls.target.clone(),
+      endTgt: tgt,
+      t: 0,
+      dur: 0.72,
+    };
+  }
+
+  startVictoryOrbit() {
+    this._celebrating = true;
+  }
+
+  stopVictoryOrbit() {
+    this._celebrating = false;
+  }
+
+  setInteractiveTargets(mode, ids, colorHex) {
+    if (this.piecesCtrl) {
+      this.piecesCtrl.showTargets(mode, ids, colorHex);
+    }
+  }
+
+  clearInteractiveTargets() {
+    if (this.piecesCtrl) {
+      this.piecesCtrl.clearTargets();
+    }
+  }
+
+  _bindEvents() {
+    window.addEventListener('resize', () => this._onResize());
+
+    this.canvas.addEventListener('pointerdown', (e) => {
+      this._downPos = { x: e.clientX, y: e.clientY };
+      this._camLerp = null;
+      this._celebrating = false;
+    });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      if (!this.piecesCtrl || !this.piecesCtrl.hasActiveTargets()) {
+        this.canvas.style.cursor = 'grab';
+        return;
+      }
+      const hit = this._pickTarget(e.clientX, e.clientY);
+      this.piecesCtrl.setHoveredTarget(hit ? hit.id : null);
+      this.canvas.style.cursor = hit ? 'pointer' : 'grab';
+      if (this.callbacks.onTargetHover) {
+        this.callbacks.onTargetHover(hit);
+      }
+    });
+
+    this.canvas.addEventListener('pointerup', (e) => {
+      if (!this._downPos) return;
+      const dist = Math.hypot(e.clientX - this._downPos.x, e.clientY - this._downPos.y);
+      this._downPos = null;
+      if (dist > 8) return; // Was an orbit drag, not a tap/click
+      if (!this.piecesCtrl || !this.piecesCtrl.hasActiveTargets()) return;
+      const hit = this._pickTarget(e.clientX, e.clientY);
+      if (hit && this.callbacks.onTargetClick) {
+        this.callbacks.onTargetClick(hit);
+      }
+    });
+  }
+
+  _pickTarget(clientX, clientY) {
+    const rect = this.canvas.getBoundingClientRect();
+    this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const meshes = this.piecesCtrl.getTargetColliders();
+    const hits = this.raycaster.intersectObjects(meshes, false);
+    if (hits.length > 0) {
+      return hits[0].object.userData; // { targetMode, id }
+    }
+    return null;
+  }
+
+  _onResize() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+    this.composer.setSize(w, h);
+    this.bloomPass.setSize(w, h);
+  }
+
+  _startLoop() {
+    const tick = () => {
+      this._raf = requestAnimationFrame(tick);
+      const dt = Math.min(this.clock.getDelta(), 0.05);
+      const elapsed = this.clock.elapsedTime;
+
+      // Camera preset glide
+      if (this._camLerp) {
+        this._camLerp.t += dt / this._camLerp.dur;
+        const k = Math.min(1, this._camLerp.t);
+        const ease = 1 - Math.pow(1 - k, 3);
+        this.camera.position.lerpVectors(this._camLerp.startPos, this._camLerp.endPos, ease);
+        this.controls.target.lerpVectors(this._camLerp.startTgt, this._camLerp.endTgt, ease);
+        if (k >= 1) this._camLerp = null;
+      } else if (this._celebrating) {
+        const a = elapsed * 0.25;
+        this.camera.position.x = Math.sin(a) * 19;
+        this.camera.position.z = Math.cos(a) * 19;
+        this.camera.position.y = 14.5 + Math.sin(elapsed * 0.6) * 1.2;
+      }
+
+      this.controls.update();
+
+      if (this.oceanAndSky) {
+        this.oceanAndSky.update(elapsed, dt);
+      }
+      for (const entry of this.hexEntries.values()) {
+        for (const fn of entry.animatables) {
+          fn(elapsed, dt);
+        }
+      }
+      if (this.piecesCtrl) {
+        this.piecesCtrl.update(elapsed, dt);
+      }
+      if (this.diceCtrl) {
+        this.diceCtrl.update(dt);
+      }
+      if (this.animQueue) {
+        this.animQueue.update(dt, elapsed);
+      }
+
+      if (this.quality === 'epic') {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+    };
+    tick();
+  }
+}
