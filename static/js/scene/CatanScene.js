@@ -39,12 +39,12 @@ export class CatanScene {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.10;
 
     // Post-processing: RenderPass -> selective UnrealBloomPass -> OutputPass
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.48, 0.82);
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.30, 0.44, 0.86);
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
 
@@ -58,6 +58,7 @@ export class CatanScene {
     this.controls.minPolarAngle = 0.16;
     this.controls.maxPolarAngle = Math.PI * 0.445;
 
+    this._setupEnvironment();
     this._setupLights();
 
     this.boardGroup = new THREE.Group();
@@ -86,13 +87,67 @@ export class CatanScene {
     this._startLoop();
   }
 
+  _setupEnvironment() {
+    // Procedural golden-hour + twilight HDRI environment via PMREMGenerator
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    pmrem.compileEquirectangularShader();
+
+    const envScene = new THREE.Scene();
+    const domeGeo = new THREE.SphereGeometry(40, 24, 16);
+    const domeMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      uniforms: {
+        uSunDir: { value: new THREE.Vector3(16, 22, -14).normalize() },
+      },
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        varying vec3 vDir;
+        void main() {
+          vec3 d = normalize(vDir);
+          float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+          vec3 seaFloor = vec3(0.08, 0.17, 0.26);
+          vec3 horizon  = vec3(0.32, 0.46, 0.62);
+          vec3 zenith   = vec3(0.09, 0.18, 0.36);
+          vec3 col = h < 0.5
+            ? mix(seaFloor, horizon, smoothstep(0.0, 0.5, h))
+            : mix(horizon, zenith, smoothstep(0.5, 1.0, h));
+
+          float sunDot = max(dot(d, uSunDir), 0.0);
+          col += vec3(1.5, 0.98, 0.54) * pow(sunDot, 10.0) * 0.95;
+          col += vec3(2.4, 1.95, 1.25) * pow(sunDot, 96.0);
+
+          float rimDot = max(dot(d, normalize(vec3(-0.7, 0.35, 0.7))), 0.0);
+          col += vec3(0.28, 0.52, 0.88) * pow(rimDot, 5.0) * 0.45;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    const dome = new THREE.Mesh(domeGeo, domeMat);
+    envScene.add(dome);
+
+    this._envRT = pmrem.fromScene(envScene, 0.035);
+    this.scene.environment = this._envRT.texture;
+    this.scene.environmentIntensity = 0.72;
+
+    domeGeo.dispose();
+    domeMat.dispose();
+    pmrem.dispose();
+  }
+
   _setupLights() {
     // Twilight sky + warm ground bounce fill
-    const hemi = new THREE.HemisphereLight('#9bc3ff', '#4b3320', 0.92);
+    const hemi = new THREE.HemisphereLight('#a6cbff', '#573b24', 0.82);
     this.scene.add(hemi);
 
     // Golden-hour epic directional sun casting soft miniature shadows
-    this.sunLight = new THREE.DirectionalLight('#ffdfa6', 2.6);
+    this.sunLight = new THREE.DirectionalLight('#ffdfa6', 2.45);
     this.sunLight.position.set(16, 22, -14);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
@@ -103,16 +158,17 @@ export class CatanScene {
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.03;
     this.scene.add(this.sunLight);
 
     // Cool sapphire epic rim light carving crisp silhouettes on peaks & castles
-    const rim = new THREE.DirectionalLight('#6da8ff', 1.15);
+    const rim = new THREE.DirectionalLight('#78b4ff', 1.05);
     rim.position.set(-15, 9, 16);
     this.scene.add(rim);
 
     // Subtle warm tabletop centerpiece glow
-    const centerGlow = new THREE.PointLight('#ffbb66', 0.65, 22);
+    const centerGlow = new THREE.PointLight('#ffbe6a', 0.58, 22);
     centerGlow.position.set(0, 5.5, 0);
     this.scene.add(centerGlow);
   }
@@ -149,15 +205,32 @@ export class CatanScene {
     this.boardData = boardData;
 
     this.oceanAndSky = new OceanAndSky(this.scene, boardData, WORLD_SCALE);
-
-    for (const hx of boardData.hexes) {
-      const entry = buildHexTile(hx, WORLD_SCALE);
-      this.boardGroup.add(entry.group);
-      this.hexEntries.set(hx.id, entry);
-    }
+    this._buildHexTiles();
 
     if (this.piecesCtrl) {
       this.piecesCtrl.initForBoard(boardData);
+    }
+  }
+
+  _buildHexTiles() {
+    const blockedIds = new Set();
+    for (const [hid, entry] of this.hexEntries.entries()) {
+      if (entry.isRobberBlocked) blockedIds.add(hid);
+    }
+    while (this.boardGroup.children.length > 0) {
+      const child = this.boardGroup.children[0];
+      this.boardGroup.remove(child);
+      child.traverse((obj) => {
+        if (obj.geometry && !obj.userData?.sharedGeo) obj.geometry.dispose();
+      });
+    }
+    this.hexEntries.clear();
+    if (!this.boardData) return;
+    for (const hx of this.boardData.hexes) {
+      const entry = buildHexTile(hx, WORLD_SCALE, this.quality);
+      if (blockedIds.has(hx.id)) entry.setRobberBlocked(true);
+      this.boardGroup.add(entry.group);
+      this.hexEntries.set(hx.id, entry);
     }
   }
 
@@ -200,7 +273,9 @@ export class CatanScene {
   }
 
   setQuality(mode) {
-    this.quality = mode === 'balanced' ? 'balanced' : 'epic';
+    const next = mode === 'balanced' ? 'balanced' : 'epic';
+    const changed = next !== this.quality;
+    this.quality = next;
     const pr = this.quality === 'epic' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
     this.renderer.setPixelRatio(pr);
     this.bloomPass.enabled = this.quality === 'epic';
@@ -211,6 +286,9 @@ export class CatanScene {
         this.sunLight.shadow.map.dispose();
         this.sunLight.shadow.map = null;
       }
+    }
+    if (changed && this.boardData) {
+      this._buildHexTiles();
     }
     this._onResize();
   }
