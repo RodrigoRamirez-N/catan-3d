@@ -376,6 +376,16 @@ def test_v2_modals_bank_no_preselect_direct_build_stats_inventory_and_invites(li
         assert f"?room={code}" in copied["log"][1], f"Invite link missing ?room=: {copied['log'][1]}"
         assert f"?room={code}" in copied["preview"]
 
+        # Verify buildInviteUrl substitutes localhost / IPv6 loopback with LAN IP and always appends ?room=
+        lan_url_check = p1.evaluate(f"""() => {{
+            const lobby = window.__catanApp.lobby;
+            lobby.setLanIp('192.168.1.42');
+            lobby.renderWaitingRoom(window.__catanApp.roomState, window.__catanApp.session.player_id);
+            const preview = document.querySelector('[data-testid="invite-url-preview"]')?.textContent || '';
+            return preview.includes('192.168.1.42') && preview.includes('?room={code}');
+        }}""")
+        assert lan_url_check is True, "Waiting room invite URL must substitute localhost with server LAN IP"
+
         # Guest opens direct invite URL -> sees dedicated Invite Join Card
         p2.goto(f"{base_url}/?room={code}", wait_until="domcontentloaded")
         p2.wait_for_selector('[data-testid="invite-join-card"]', timeout=15000)
@@ -384,8 +394,8 @@ def test_v2_modals_bank_no_preselect_direct_build_stats_inventory_and_invites(li
         p2.click('[data-testid="btn-accept-invite"]')
         p2.wait_for_selector('[data-testid="waiting-room-code"]', timeout=12000)
 
-        # Guest leaves waiting room -> seat is freed on server!
-        p2.click('[data-testid="btn-leave-waiting-room"]')
+        # Guest presses browser Back (popstate) in waiting room -> leaves cleanly & frees seat on server!
+        p2.evaluate("() => window.history.back()")
         p2.wait_for_selector('[data-testid="btn-play-solo"]', timeout=10000)
         deadline = time.time() + 5.0
         while time.time() < deadline:
@@ -525,10 +535,28 @@ def test_v2_modals_bank_no_preselect_direct_build_stats_inventory_and_invites(li
         p1.wait_for_function(f"() => window.__catanApp.gameState.last_event_seq > {seq_before_touch}", timeout=8000)
         assert "3/15" in p1.text_content('[data-testid="reserve-roads"]')
 
-        # Desktop 1-click test: single click builds city immediately!
+        # Desktop real mouse hover + right-click guard + left-click 1-click build!
         city_vid = p1.evaluate("() => window.__catanApp.gameState.private_self.legal_targets.city_vertices[0]")
+        city_pt = p1.evaluate(f"""() => {{
+            const a = window.__catanApp;
+            const v = a.gameState.board.vertices[{city_vid}];
+            return a.sceneCtrl.projectToScreen(a.sceneCtrl.worldPos(v.x, v.z, 0.85));
+        }}""")
+        p1.mouse.move(city_pt["x"], city_pt["y"])
+        p1.wait_for_selector("#board-hover-tip:not(.hidden)", timeout=5000)
+        assert "2🌾 3⛏" in p1.text_content("#board-hover-tip")
+
+        # Important #1: Right-clicking a lit build marker MUST NOT trigger an unintended build!
+        seq_before_right = p1.evaluate("() => window.__catanApp.gameState.last_event_seq")
+        p1.mouse.click(city_pt["x"], city_pt["y"], button="right")
+        time.sleep(0.25)
+        assert p1.evaluate("() => window.__catanApp.gameState.last_event_seq") == seq_before_right, (
+            "Right-clicking on canvas must NOT build!"
+        )
+
+        # Left-click on desktop builds the city in 1 click immediately!
         seq_before_city = p1.evaluate("() => window.__catanApp.gameState.last_event_seq")
-        p1.evaluate(f"() => window.__catanApp.sceneCtrl.handlePointerSelectOrConfirm({{ targetMode: 'city', id: {city_vid} }}, 'mouse')")
+        p1.mouse.click(city_pt["x"], city_pt["y"], button="left")
         p1.wait_for_function(f"() => window.__catanApp.gameState.last_event_seq > {seq_before_city}", timeout=8000)
         assert "1/4" in p1.text_content('[data-testid="reserve-cities"]')
         assert "1/5" in p1.text_content('[data-testid="reserve-settlements"]')
@@ -570,9 +598,21 @@ def test_v2_modals_bank_no_preselect_direct_build_stats_inventory_and_invites(li
         p1.keyboard.press("Escape")
         time.sleep(0.15)
         assert p1.locator('[data-testid="modal-discard"]').is_visible(), "Escape must NOT close mandatory DISCARD modal!"
+
+        # Mandatory STEAL modal MUST NOT close on Escape!
+        bot_id = next(pl.id for pl in solo_room.game.players if pl.id != human_id)
+        solo_room.game.phase = "STEAL"
+        solo_room.game.pending_discards = {}
+        solo_room.game.steal_candidates = [bot_id]
+        push_room_state(solo_room)
+        p1.wait_for_selector('[data-testid="modal-steal"]', timeout=8000)
+        p1.keyboard.press("Escape")
+        time.sleep(0.15)
+        assert p1.locator('[data-testid="modal-steal"]').is_visible(), "Escape must NOT close mandatory STEAL modal!"
+
         # Restore MAIN phase cleanly
         solo_room.game.phase = "MAIN"
-        solo_room.game.pending_discards = {}
+        solo_room.game.steal_candidates = []
         push_room_state(solo_room)
         p1.wait_for_selector("#modal-root", state="hidden", timeout=8000)
 

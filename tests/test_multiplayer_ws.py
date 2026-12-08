@@ -454,3 +454,12 @@ def test_leave_room_rejected_after_game_started_and_server_info_endpoint():
                     err = m
                     break
             assert err is not None and err["code"] == "GAME_IN_PROGRESS"
+
+        # After the solo human disconnects (zero sockets left), the bot loop must exit cleanly!
+        room = app.state.room_manager.rooms[code]
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if room.bot_task is None or room.bot_task.done():
+                break
+            time.sleep(0.05)
+        assert room.bot_task is None or room.bot_task.done(), "Solo bot loop must stop when no sockets remain"

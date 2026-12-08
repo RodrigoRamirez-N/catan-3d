@@ -185,7 +185,7 @@ function buildMaterialSet(quality) {
   const forestMaps = buildPbrTriple(groundSize, 2.2, 2.2, (u, v, out) => {
     const macro = tileFbm(u, v, 6, 4, 11);
     const detail = tileFbm(u, v, 24, 3, 29);
-    const needles = tileNoise((u + v * 0.65) % 1, (v - u * 0.35 + 1) % 1, 48, 43);
+    const needles = tileNoise((u + v) % 1, (v - u + 1) % 1, 48, 43);
     const mossMask = Math.max(0, Math.min(1, (macro - 0.36) * 2.4));
 
     // Damp loam vs lush emerald moss + warm pine-needle flecks
@@ -237,7 +237,7 @@ function buildMaterialSet(quality) {
   // 4. FIELDS: Plowed dark-loam agricultural furrows with sunlit golden stubble crests
   const fieldsMaps = buildPbrTriple(groundSize, 2.6, 2.6, (u, v, out) => {
     const warp = tileFbm(u, v, 4, 2, 151) * 0.045;
-    const furrowPhase = (u + v * 0.25 + warp) * Math.PI * 22;
+    const furrowPhase = (u + v * 0.25 + warp) * Math.PI * 24;
     const ridge = Math.sin(furrowPhase) * 0.5 + 0.5;
     const sharpRidge = Math.pow(ridge, 0.78);
     const soil = tileFbm(u, v, 20, 3, 167);

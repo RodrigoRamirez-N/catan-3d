@@ -562,10 +562,26 @@ export class PiecesBuilder {
     this.targetsGroup.updateMatrixWorld(true);
   }
 
-  _renderGhostForKey(key) {
-    while (this.ghostGroup.children.length > 0) {
-      this.ghostGroup.remove(this.ghostGroup.children[0]);
+  _disposeGroupChildren(group) {
+    const disposedMats = new Set();
+    while (group.children.length > 0) {
+      const child = group.children[0];
+      group.remove(child);
+      child.traverse((obj) => {
+        if (obj.geometry) obj.geometry.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+        for (const m of mats) {
+          if (m && !disposedMats.has(m)) {
+            disposedMats.add(m);
+            m.dispose();
+          }
+        }
+      });
     }
+  }
+
+  _renderGhostForKey(key) {
+    this._disposeGroupChildren(this.ghostGroup);
     this.ghostMesh = null;
     if (!key || !this.targetVisuals.has(key)) return;
     const vis = this.targetVisuals.get(key);
@@ -604,12 +620,8 @@ export class PiecesBuilder {
     this.selectedKey = null;
     this.targetColliders = [];
     this.targetVisuals.clear();
-    while (this.targetsGroup.children.length > 0) {
-      this.targetsGroup.remove(this.targetsGroup.children[0]);
-    }
-    while (this.ghostGroup.children.length > 0) {
-      this.ghostGroup.remove(this.ghostGroup.children[0]);
-    }
+    this._disposeGroupChildren(this.targetsGroup);
+    this._disposeGroupChildren(this.ghostGroup);
     this.ghostMesh = null;
   }
 

@@ -193,10 +193,7 @@ export class CatanScene {
   }
 
   loadBoard(boardData) {
-    // Clear prior board cleanly
-    while (this.boardGroup.children.length > 0) {
-      this.boardGroup.remove(this.boardGroup.children[0]);
-    }
+    // Clear prior ocean cleanly; _buildHexTiles disposes & replaces boardGroup geometries
     if (this.oceanAndSky) {
       this.oceanAndSky.dispose();
       this.oceanAndSky = null;
@@ -347,15 +344,35 @@ export class CatanScene {
 
   _bindEvents() {
     window.addEventListener('resize', () => this._onResize());
+    this._activePointers = new Set();
 
     this.canvas.addEventListener('pointerdown', (e) => {
-      this._downPos = { x: e.clientX, y: e.clientY, pointerType: e.pointerType };
+      this._activePointers.add(e.pointerId);
       this._camLerp = null;
       this._celebrating = false;
+
+      // Ignore secondary/middle mouse clicks and multi-touch pinch gestures for board taps
+      if (this._activePointers.size > 1 || (e.pointerType !== 'touch' && e.button !== 0)) {
+        this._downPos = null;
+        return;
+      }
+      this._downPos = {
+        x: e.clientX,
+        y: e.clientY,
+        pointerType: e.pointerType,
+        pointerId: e.pointerId,
+        button: e.button,
+      };
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch') return;
+      // Pause hover picking while dragging or holding any mouse button (orbit/pan/zoom)
+      if (this._downPos || (e.buttons && e.buttons !== 0)) {
+        if (this.piecesCtrl) this.piecesCtrl.setHoveredTarget(null);
+        if (this.callbacks.onTargetHover) this.callbacks.onTargetHover(null, e.clientX, e.clientY);
+        return;
+      }
       if (!this.piecesCtrl || !this.piecesCtrl.hasActiveTargets()) {
         this.canvas.style.cursor = 'grab';
         if (this.callbacks.onTargetHover) this.callbacks.onTargetHover(null, e.clientX, e.clientY);
@@ -374,11 +391,22 @@ export class CatanScene {
       if (this.callbacks.onTargetHover) this.callbacks.onTargetHover(null, 0, 0);
     });
 
+    this.canvas.addEventListener('pointercancel', (e) => {
+      this._activePointers.delete(e.pointerId);
+      if (this._downPos?.pointerId === e.pointerId) {
+        this._downPos = null;
+      }
+    });
+
     this.canvas.addEventListener('pointerup', (e) => {
-      if (!this._downPos) return;
-      const dist = Math.hypot(e.clientX - this._downPos.x, e.clientY - this._downPos.y);
-      const pType = e.pointerType || this._downPos.pointerType || 'mouse';
+      this._activePointers.delete(e.pointerId);
+      const down = this._downPos;
+      if (!down || down.pointerId !== e.pointerId) return;
       this._downPos = null;
+
+      const pType = e.pointerType || down.pointerType || 'mouse';
+      if (pType !== 'touch' && e.button !== 0) return;
+      const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
       if (dist > 8) return; // Was an orbit drag, not a tap/click
       if (!this.piecesCtrl || !this.piecesCtrl.hasActiveTargets()) return;
       const hit = this._pickTarget(e.clientX, e.clientY);

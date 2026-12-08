@@ -66,7 +66,7 @@ class CatanApp {
         this._send({ type: 'set_seat_bot', seat_index: seatIndex, is_bot: isBot, difficulty }),
       onStartGame: () => this._send({ type: 'start_game' }),
       onLeaveRoom: () => this._leaveRoom(),
-      onToast: (msg) => this.toast(msg),
+      onToast: (msg, isError = false) => this.toast(msg, isError),
     });
 
     this.hud = new HudUI({
@@ -339,6 +339,7 @@ class CatanApp {
     if (window.location.search) {
       window.history.replaceState({}, '', '/');
     }
+    this.lobby.prefillCode = '';
     this.modals.close();
     this.hud.hide();
     this.lobby.renderLanding();

@@ -424,11 +424,18 @@ export class HudUI {
     };
 
     let maxObservedPct = 0;
+    let topNum = null;
+    let topCount = 0;
     for (let n = 2; n <= 12; n++) {
       const c = Number(counts[String(n)] ?? counts[n] ?? 0);
       if (total > 0) maxObservedPct = Math.max(maxObservedPct, c / total);
+      if (c > topCount) {
+        topCount = c;
+        topNum = n;
+      }
     }
     const axisMax = Math.max(0.22, maxObservedPct * 1.08);
+    const topLabel = topNum !== null ? ` · Top: <strong>${topNum}</strong> (${topCount}×)` : '';
 
     const rowsHtml = [];
     for (let n = 2; n <= 12; n++) {
@@ -460,8 +467,8 @@ export class HudUI {
       <div class="panel stats-body" data-testid="dice-stats-body">
         ${rowsHtml.join('')}
         <div class="dice-stat-footer">
-          <span>Total: <strong data-testid="dice-stats-total">${total}</strong> tiradas</span>
-          <span>▏ = prob. teórica</span>
+          <span>Total: <strong data-testid="dice-stats-total">${total}</strong>${topLabel}</span>
+          <span>▏ teórico</span>
         </div>
       </div>
     `;

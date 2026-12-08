@@ -40,7 +40,11 @@ export async function copyToClipboard(text) {
 
 export function buildInviteUrl(code, lanIp = null) {
   const loc = window.location;
-  const isLocalHost = loc.hostname === 'localhost' || loc.hostname === '127.0.0.1';
+  const isLocalHost =
+    loc.hostname === 'localhost' ||
+    loc.hostname === '127.0.0.1' ||
+    loc.hostname === '::1' ||
+    loc.hostname === '[::1]';
   let origin = loc.origin;
   if (isLocalHost && lanIp && lanIp !== '127.0.0.1') {
     const portPart = loc.port ? `:${loc.port}` : '';
