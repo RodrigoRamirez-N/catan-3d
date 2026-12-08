@@ -480,8 +480,8 @@ export class PiecesBuilder {
           orb.position.y = 0.96;
           wrap.add(orb);
 
-          collider = new THREE.Mesh(new THREE.SphereGeometry(0.62, 8, 8), invMat);
-          collider.position.y = 0.48;
+          collider = new THREE.Mesh(new THREE.SphereGeometry(0.64, 8, 8), invMat);
+          collider.position.y = 0.36;
           collider.userData = { targetMode: 'city', id };
           wrap.add(collider);
 
@@ -559,6 +559,7 @@ export class PiecesBuilder {
     addGroup('city', groups.city);
     addGroup('road', groups.road);
     addGroup('robber', groups.robber);
+    this.targetsGroup.updateMatrixWorld(true);
   }
 
   _renderGhostForKey(key) {

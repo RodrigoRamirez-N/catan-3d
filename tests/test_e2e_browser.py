@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 import time
@@ -13,7 +14,7 @@ from playwright.sync_api import sync_playwright
 
 from server.main import create_app
 
-SHOTS_DIR = Path(__file__).resolve().parent.parent / ".superpowers" / "sdd" / "2026-12-07-catan-3d"
+SHOTS_DIR = Path(__file__).resolve().parent.parent / ".superpowers" / "sdd" / "2026-12-08-catan-3d-v2"
 
 
 def _free_port() -> int:
@@ -318,3 +319,316 @@ def test_review_fixes_rematch_cleanup_sails_hud_spanish_log_and_code_4000(live_s
         assert code_4000_safe is True, "Close code 4000 must stop reconnect loop without wiping session"
 
         br.close()
+
+
+def test_v2_modals_bank_no_preselect_direct_build_stats_inventory_and_invites(live_server):
+    """Comprehensive v2 E2E test pinning all 5 Review Focus items + realistic PBR terrain visuals."""
+    base_url, app = live_server
+    SHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    def push_room_state(room):
+        rm = app.state.room_manager
+        asyncio.run_coroutine_threadsafe(rm._broadcast_state(room, events=[]), rm.app_loop).result(timeout=5)
+
+    with sync_playwright() as p:
+        br1 = _launch_browser(p)
+        br2 = _launch_browser(p)
+        ctx1 = br1.new_context(viewport={"width": 1366, "height": 840})
+        ctx2 = br2.new_context(viewport={"width": 1100, "height": 720})
+        p1 = ctx1.new_page()
+        p2 = ctx2.new_page()
+        p1.on("console", lambda m: console_errors.append(f"p1:{m.text}") if m.type == "error" else None)
+        p2.on("console", lambda m: console_errors.append(f"p2:{m.text}") if m.type == "error" else None)
+        p1.on("pageerror", lambda err: page_errors.append(f"p1:{err}"))
+        p2.on("pageerror", lambda err: page_errors.append(f"p2:{err}"))
+
+        # -----------------------------------------------------------------
+        # 1. HTTP LAN Clipboard Fallback + Invite URL + Direct Invite Card + Waiting-Room Leave
+        # -----------------------------------------------------------------
+        p1.goto(base_url, wait_until="domcontentloaded")
+        p1.wait_for_selector('[data-testid="btn-create-room"]', timeout=15000)
+        p1.fill('[data-testid="player-name-input"]', "Rodrigo")
+        p1.select_option("#multi-players", "3")
+        p1.click('[data-testid="btn-create-room"]')
+        p1.wait_for_selector('[data-testid="waiting-room-code"]', timeout=12000)
+        code = p1.text_content('[data-testid="waiting-room-code"]').strip()
+
+        # Simulate non-HTTPS LAN where navigator.clipboard is undefined & capture execCommand copies
+        copied = p1.evaluate("""() => {
+            Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+            const log = [];
+            document.execCommand = (cmd) => {
+                if (cmd === 'copy') {
+                    const ta = document.activeElement;
+                    log.push(ta ? ta.value : '');
+                    return true;
+                }
+                return false;
+            };
+            document.querySelector('[data-testid="btn-copy-code"]').click();
+            document.querySelector('[data-testid="btn-copy-link"]').click();
+            const preview = document.querySelector('[data-testid="invite-url-preview"]')?.textContent || '';
+            return { log, preview };
+        }""")
+        assert copied["log"][0] == code
+        assert f"?room={code}" in copied["log"][1], f"Invite link missing ?room=: {copied['log'][1]}"
+        assert f"?room={code}" in copied["preview"]
+
+        # Guest opens direct invite URL -> sees dedicated Invite Join Card
+        p2.goto(f"{base_url}/?room={code}", wait_until="domcontentloaded")
+        p2.wait_for_selector('[data-testid="invite-join-card"]', timeout=15000)
+        assert code in p2.text_content('[data-testid="invite-join-card"]')
+        p2.fill('[data-testid="invite-name-input"]', "Camila")
+        p2.click('[data-testid="btn-accept-invite"]')
+        p2.wait_for_selector('[data-testid="waiting-room-code"]', timeout=12000)
+
+        # Guest leaves waiting room -> seat is freed on server!
+        p2.click('[data-testid="btn-leave-waiting-room"]')
+        p2.wait_for_selector('[data-testid="btn-play-solo"]', timeout=10000)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            room = app.state.room_manager.rooms.get(code)
+            if room and room.seats[1].player_id is None:
+                break
+            time.sleep(0.05)
+        assert app.state.room_manager.rooms[code].seats[1].player_id is None, "Guest seat not released on leave_room!"
+        br2.close()
+
+        # Host leaves empty waiting room -> room deleted on server!
+        p1.click('[data-testid="btn-leave-waiting-room"]')
+        p1.wait_for_selector('[data-testid="btn-play-solo"]', timeout=10000)
+        deadline = time.time() + 5.0
+        while time.time() < deadline and code in app.state.room_manager.rooms:
+            time.sleep(0.05)
+        assert code not in app.state.room_manager.rooms, "Empty waiting room should be deleted when last player leaves!"
+
+        # -----------------------------------------------------------------
+        # 2. Solo Match -> Setup -> Roll -> MAIN Direct Building + Vertex Priority + Touch 2-Tap
+        # -----------------------------------------------------------------
+        p1.fill('[data-testid="player-name-input"]', "Rodrigo")
+        p1.click('[data-testid="btn-play-solo"]')
+        p1.wait_for_selector('[data-testid="turn-banner"]', timeout=15000)
+
+        # Complete human's setup turns
+        for _ in range(6):
+            p1.wait_for_function(
+                """() => {
+                    const a = window.__catanApp;
+                    if (!a || !a.gameState) return false;
+                    const g = a.gameState;
+                    return g.current_player_id === a.session.player_id &&
+                           (g.phase.startsWith('SETUP_') || g.phase === 'PRE_ROLL');
+                }""",
+                timeout=20000,
+            )
+            if p1.evaluate("() => window.__catanApp.gameState.phase") == "PRE_ROLL":
+                break
+            seq_before = p1.evaluate("() => window.__catanApp.gameState.last_event_seq")
+            p1.evaluate("""() => {
+                const a = window.__catanApp;
+                const c = a.piecesCtrl.getTargetColliders()[0];
+                a._onBoardTargetClick(c.userData);
+            }""")
+            p1.wait_for_function(
+                f"() => window.__catanApp.gameState.last_event_seq > {seq_before}",
+                timeout=10000,
+            )
+
+        # Roll dice & guarantee MAIN phase (if 7 rolled, move robber and settle into MAIN)
+        p1.click('[data-testid="btn-roll"]')
+        p1.wait_for_selector('[data-testid="last-dice"]', timeout=10000)
+        for _ in range(4):
+            phase = p1.evaluate("() => window.__catanApp.gameState.phase")
+            if phase == "MAIN":
+                break
+            if phase == "MOVE_ROBBER":
+                p1.evaluate("""() => {
+                    const a = window.__catanApp;
+                    const h = a.gameState.private_self.legal_targets.robber_hexes[0];
+                    a._send({ type: 'move_robber', hex_id: h });
+                }""")
+            elif phase == "STEAL":
+                p1.evaluate("""() => {
+                    const a = window.__catanApp;
+                    const v = a.gameState.steal_candidates[0];
+                    if (v) a._send({ type: 'steal_card', victim_id: v });
+                }""")
+            time.sleep(0.25)
+
+        p1.wait_for_function("() => window.__catanApp.gameState.phase === 'MAIN'", timeout=10000)
+
+        # Verify pre-selection build buttons are GONE!
+        assert p1.locator("#btn-build-road").count() == 0
+        assert p1.locator("#btn-build-settlement").count() == 0
+        assert p1.locator("#btn-build-city").count() == 0
+        assert p1.locator("#btn-cancel-mode").count() == 0
+
+        # Grant human resources on server to unlock simultaneous roads + city upgrades (and settlements)
+        solo_code = p1.evaluate("() => window.__catanApp.session.room_code")
+        human_id = p1.evaluate("() => window.__catanApp.session.player_id")
+        solo_room = app.state.room_manager.rooms[solo_code]
+        human_pl = next(pl for pl in solo_room.game.players if pl.id == human_id)
+        human_pl.resources.update(
+            {"wood": 4, "brick": 4, "sheep": 2, "wheat": 4, "ore": 4}
+        )
+        push_room_state(solo_room)
+
+        p1.wait_for_function("""() => {
+            const cols = window.__catanApp.piecesCtrl.getTargetColliders();
+            const modes = new Set(cols.map(c => c.userData.targetMode));
+            return modes.has('road') && modes.has('city');
+        }""", timeout=8000)
+
+        # Verify vertex-over-edge priority in _pickTarget when picking at a legal city vertex's screen pos
+        vertex_priority_ok = p1.evaluate("""() => {
+            const a = window.__catanApp;
+            const cityVid = a.gameState.private_self.legal_targets.city_vertices[0];
+            const v = a.gameState.board.vertices[cityVid];
+            const sc = a.sceneCtrl.projectToScreen(a.sceneCtrl.worldPos(v.x, v.z, 0.85));
+            const hit = a.sceneCtrl._pickTarget(sc.x, sc.y);
+            return hit && hit.targetMode === 'city' && hit.id === cityVid;
+        }""")
+        assert vertex_priority_ok is True, "Vertex target (city) must win priority over adjacent road edge!"
+
+        # Open Dice Stats panel + verify piece reserve & capture rich HUD + realistic PBR screenshot!
+        p1.click('[data-testid="btn-toggle-stats"]')
+        p1.wait_for_selector('[data-testid="dice-stats-body"]:visible', timeout=5000)
+        stats_total = int(p1.text_content('[data-testid="dice-stats-total"]').strip())
+        assert stats_total == solo_room.game.total_rolls and stats_total >= 1
+
+        reserve_text = p1.text_content('[data-testid="piece-reserve"]')
+        assert "2/15" in reserve_text and "2/5" in reserve_text and "0/4" in reserve_text
+        # Verify top HUD scoreboard never collides horizontally with right toolbar at 1366px
+        top_no_overlap = p1.evaluate("""() => {
+            const pills = Array.from(document.querySelectorAll('.player-pill'));
+            const tools = document.querySelector('.top-tools').getBoundingClientRect();
+            const maxRight = Math.max(...pills.map(p => p.getBoundingClientRect().right));
+            return maxRight <= tools.left + 2;
+        }""")
+        assert top_no_overlap is True, "Top HUD player pills overlap right toolbar!"
+        time.sleep(0.4)
+        p1.screenshot(path=str(SHOTS_DIR / "05_v2_hud_stats_direct_build.png"))
+
+        # Touch 2-tap test: 1st tap selects & pins tooltip without building; 2nd tap builds!
+        road_id = p1.evaluate("() => window.__catanApp.gameState.private_self.legal_targets.road_edges[0]")
+        seq_before_touch = p1.evaluate("() => window.__catanApp.gameState.last_event_seq")
+        p1.evaluate(f"() => window.__catanApp.sceneCtrl.handlePointerSelectOrConfirm({{ targetMode: 'road', id: {road_id} }}, 'touch')")
+        time.sleep(0.2)
+        assert p1.evaluate("() => window.__catanApp.gameState.last_event_seq") == seq_before_touch
+        assert p1.locator("#board-hover-tip.touch-pinned").is_visible()
+        assert "1🌲 1🧱" in p1.text_content("#board-hover-tip")
+
+        # 2nd tap confirms and builds the road!
+        p1.evaluate(f"() => window.__catanApp.sceneCtrl.handlePointerSelectOrConfirm({{ targetMode: 'road', id: {road_id} }}, 'touch')")
+        p1.wait_for_function(f"() => window.__catanApp.gameState.last_event_seq > {seq_before_touch}", timeout=8000)
+        assert "3/15" in p1.text_content('[data-testid="reserve-roads"]')
+
+        # Desktop 1-click test: single click builds city immediately!
+        city_vid = p1.evaluate("() => window.__catanApp.gameState.private_self.legal_targets.city_vertices[0]")
+        seq_before_city = p1.evaluate("() => window.__catanApp.gameState.last_event_seq")
+        p1.evaluate(f"() => window.__catanApp.sceneCtrl.handlePointerSelectOrConfirm({{ targetMode: 'city', id: {city_vid} }}, 'mouse')")
+        p1.wait_for_function(f"() => window.__catanApp.gameState.last_event_seq > {seq_before_city}", timeout=8000)
+        assert "1/4" in p1.text_content('[data-testid="reserve-cities"]')
+        assert "1/5" in p1.text_content('[data-testid="reserve-settlements"]')
+
+        # -----------------------------------------------------------------
+        # 3. Modals Footer Close Buttons + Escape + Bank Trade Zero Pre-Selection + Mandatory DISCARD
+        # -----------------------------------------------------------------
+        # Costs modal footer "Entendido" button
+        p1.click("#btn-costs")
+        p1.wait_for_selector("#modal-root:not(.hidden)", timeout=5000)
+        p1.locator('#modal-root .modal-card button[data-close-modal]:not(.btn-icon)').click()
+        p1.wait_for_selector("#modal-root", state="hidden", timeout=5000)
+
+        # Trade modal: bank trade has ZERO pre-selected resources & disabled button until both chosen
+        p1.click('[data-testid="btn-trade"]')
+        p1.wait_for_selector("#btn-do-bank-trade", timeout=5000)
+        bank_state = p1.evaluate("""() => ({
+            activeGive: document.querySelectorAll('[data-bgive].btn-active-mode').length,
+            activeRecv: document.querySelectorAll('[data-brecv].btn-active-mode').length,
+            disabled: document.querySelector('#btn-do-bank-trade').disabled,
+        })""")
+        assert bank_state == {"activeGive": 0, "activeRecv": 0, "disabled": True}
+
+        # Close trade modal via footer "Cerrar" button (NOT corner X!)
+        p1.locator('#modal-root .modal-card button[data-close-modal]:not(.btn-icon)').click()
+        p1.wait_for_selector("#modal-root", state="hidden", timeout=5000)
+
+        # Re-open trade modal & close with Escape
+        p1.click('[data-testid="btn-trade"]')
+        p1.wait_for_selector("#modal-root:not(.hidden)", timeout=5000)
+        p1.keyboard.press("Escape")
+        p1.wait_for_selector("#modal-root", state="hidden", timeout=5000)
+
+        # Mandatory DISCARD modal MUST NOT close on Escape!
+        solo_room.game.phase = "DISCARD"
+        solo_room.game.pending_discards = {human_id: 4}
+        push_room_state(solo_room)
+        p1.wait_for_selector('[data-testid="modal-discard"]', timeout=8000)
+        p1.keyboard.press("Escape")
+        time.sleep(0.15)
+        assert p1.locator('[data-testid="modal-discard"]').is_visible(), "Escape must NOT close mandatory DISCARD modal!"
+        # Restore MAIN phase cleanly
+        solo_room.game.phase = "MAIN"
+        solo_room.game.pending_discards = {}
+        push_room_state(solo_room)
+        p1.wait_for_selector("#modal-root", state="hidden", timeout=8000)
+
+        # -----------------------------------------------------------------
+        # 4. Close-Up Realistic PBR Terrain Screenshots + Balanced Quality Toggle Check
+        # -----------------------------------------------------------------
+        # Hide stats drawer & guides briefly for clean close-up beauty captures of the 3D terrains
+        p1.click('[data-testid="btn-toggle-stats"]')
+        p1.evaluate("""() => {
+            const sc = window.__catanApp.sceneCtrl;
+            sc.camera.position.set(11.5, 13.5, 13.5);
+            sc.controls.target.set(0, 0.3, 0);
+            sc.controls.update();
+        }""")
+        time.sleep(0.5)
+        p1.screenshot(path=str(SHOTS_DIR / "06_v2_realistic_island.png"))
+
+        p1.evaluate("""() => {
+            const sc = window.__catanApp.sceneCtrl;
+            sc.camera.position.set(4.2, 6.2, 7.6);
+            sc.controls.target.set(0.0, 0.45, 0.0);
+            sc.controls.update();
+        }""")
+        time.sleep(0.5)
+        p1.screenshot(path=str(SHOTS_DIR / "07_v2_closeup_terrains.png"))
+
+        # Toggle Balanced -> Epic live terrain rebuild with zero errors
+        p1.click("#btn-quality")
+        time.sleep(0.35)
+        assert p1.evaluate("() => window.__catanApp.sceneCtrl.quality") == "balanced"
+        p1.click("#btn-quality")
+        time.sleep(0.35)
+        assert p1.evaluate("() => window.__catanApp.sceneCtrl.quality") == "epic"
+
+        # -----------------------------------------------------------------
+        # 5. Exit Confirm & Browser Back (popstate) Guard
+        # -----------------------------------------------------------------
+        # Popstate while a dismissible modal is open closes only the modal
+        p1.click("#btn-costs")
+        p1.wait_for_selector("#modal-root:not(.hidden)", timeout=5000)
+        p1.evaluate("() => window.history.back()")
+        p1.wait_for_selector("#modal-root", state="hidden", timeout=5000)
+        assert p1.locator('[data-testid="hand-dock"]').is_visible()
+
+        # Click "Salir" in active game -> opens confirm leave modal; Cancel keeps game active
+        p1.click('[data-testid="btn-exit-game"]')
+        p1.wait_for_selector('[data-testid="modal-confirm-leave"]', timeout=5000)
+        p1.locator('#modal-root .modal-card button[data-close-modal]:not(.btn-icon)').click()
+        p1.wait_for_selector("#modal-root", state="hidden", timeout=5000)
+
+        # Popstate with no modal open during active game -> opens confirm leave modal!
+        p1.evaluate("() => window.history.back()")
+        p1.wait_for_selector('[data-testid="modal-confirm-leave"]', timeout=5000)
+        p1.click('[data-testid="btn-confirm-leave"]')
+        p1.wait_for_selector('[data-testid="btn-play-solo"]', timeout=10000)
+
+        assert console_errors == [], f"v2 E2E console errors: {console_errors}"
+        assert page_errors == [], f"v2 E2E page errors: {page_errors}"
+        br1.close()

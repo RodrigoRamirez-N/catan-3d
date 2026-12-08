@@ -368,7 +368,7 @@ export class LobbyUI {
         <div class="seats-grid">${seatsHtml}</div>
 
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-          <button id="btn-leave-room" class="btn btn-danger">🚪 Salir</button>
+          <button id="btn-leave-room" data-testid="btn-leave-waiting-room" class="btn btn-danger">🚪 Salir</button>
           ${
             isHost
               ? `<button id="btn-start-game" data-testid="btn-start-game" class="btn btn-primary" ${canStart ? '' : 'disabled'}>

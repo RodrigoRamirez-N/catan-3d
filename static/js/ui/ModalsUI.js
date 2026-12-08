@@ -45,7 +45,7 @@ export class ModalsUI {
     this.currentModal = name;
     this.dismissible = dismissible;
     this.root.classList.remove('hidden');
-    this.root.innerHTML = `<div class="panel modal-card">${html}</div>`;
+    this.root.innerHTML = `<div class="panel modal-card" data-testid="modal-${esc(name.replace(/_/g, '-'))}">${html}</div>`;
     window.removeEventListener('keydown', this._onKeyDown);
     if (dismissible) {
       window.addEventListener('keydown', this._onKeyDown);
