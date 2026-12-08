@@ -98,6 +98,20 @@ export class Dice3D {
     this._active = null;
   }
 
+  cancel() {
+    if (this._active && this._active.resolve) {
+      const done = this._active.resolve;
+      this._active = null;
+      this.group.visible = false;
+      this.ringMat.opacity = 0;
+      done();
+    } else {
+      this._active = null;
+      this.group.visible = false;
+      this.ringMat.opacity = 0;
+    }
+  }
+
   roll(d1, d2, speedMult = 1.0) {
     return new Promise((resolve) => {
       if (this._active && this._active.resolve) {

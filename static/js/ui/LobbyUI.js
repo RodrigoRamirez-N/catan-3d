@@ -10,13 +10,57 @@ function esc(str) {
     .replace(/"/g, '&quot;');
 }
 
+export async function copyToClipboard(text) {
+  if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to HTTP-safe textarea fallback
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+export function buildInviteUrl(code, lanIp = null) {
+  const loc = window.location;
+  const isLocalHost = loc.hostname === 'localhost' || loc.hostname === '127.0.0.1';
+  let origin = loc.origin;
+  if (isLocalHost && lanIp && lanIp !== '127.0.0.1') {
+    const portPart = loc.port ? `:${loc.port}` : '';
+    origin = `${loc.protocol}//${lanIp}${portPart}`;
+  }
+  return `${origin}/?room=${encodeURIComponent(code)}`;
+}
+
 export class LobbyUI {
   constructor(rootEl, callbacks) {
     this.root = rootEl;
-    this.cb = callbacks; // { onCreateSolo, onCreateMulti, onJoinRoom, onConfigure, onSetSeatBot, onStartGame, onLeaveRoom }
+    this.cb = callbacks; // { onCreateSolo, onCreateMulti, onJoinRoom, onConfigure, onSetSeatBot, onStartGame, onLeaveRoom, onGoLanding }
     this.savedName = localStorage.getItem('catan_player_name') || '';
+    this.lanIp = null;
     const params = new URLSearchParams(window.location.search);
     this.prefillCode = (params.get('room') || '').toUpperCase();
+  }
+
+  setLanIp(ip) {
+    this.lanIp = ip;
   }
 
   hide() {
@@ -155,12 +199,85 @@ export class LobbyUI {
     });
   }
 
+  renderInviteJoin(roomSummary, code, errorMsg = null) {
+    this.show();
+    const canJoin = roomSummary && !roomSummary.started && roomSummary.seats.some((s) => !s.player_id);
+    const seatsPreview = roomSummary
+      ? roomSummary.seats
+          .map(
+            (s) => `
+          <div class="seat-card">
+            <div class="seat-left">
+              <span class="color-swatch" style="background:${esc(s.color_hex)};"></span>
+              <div>
+                <div style="font-weight:700;">${s.player_id ? esc(s.name) : `Asiento ${s.seat_index + 1} libre`}</div>
+                <div class="seat-meta">${s.is_bot ? '🤖 Bot IA' : s.player_id ? 'Jugador humano' : 'Disponible para ti'}</div>
+              </div>
+            </div>
+          </div>`
+          )
+          .join('')
+      : '';
+
+    this.root.innerHTML = `
+      <div class="panel lobby-shell" data-testid="invite-join-card" style="max-width:560px;">
+        <div class="lobby-header">
+          <h1 class="lobby-title">INVITACIÓN A CATÁN 3D</h1>
+          <p class="lobby-sub">Sala <strong style="color:var(--gold);letter-spacing:0.12em;">${esc(code)}</strong></p>
+        </div>
+
+        ${
+          errorMsg || !roomSummary
+            ? `<p style="text-align:center;color:var(--danger);margin-bottom:18px;">${esc(errorMsg || 'Esta sala ya no existe o expiró.')}</p>`
+            : roomSummary.started
+            ? `<p style="text-align:center;color:var(--danger);margin-bottom:18px;">La partida en esta sala ya comenzó.</p>`
+            : !canJoin
+            ? `<p style="text-align:center;color:var(--danger);margin-bottom:18px;">La sala ya está llena.</p>`
+            : `
+          <p class="seat-meta" style="text-align:center;margin-bottom:14px;">
+            Mapa: <strong>${roomSummary.board_mode === 'classic' ? 'Clásico Oficial' : 'Aleatorio Equilibrado'}</strong> ·
+            Puertos: <strong>${roomSummary.harbor_mode === 'classic' ? 'Clásicos' : 'Aleatorios'}</strong>
+          </p>
+          <div class="seats-grid">${seatsPreview}</div>
+          <div class="lobby-name-bar" style="margin-bottom:16px;">
+            <label for="invite-name-input">Tu nombre de colono</label>
+            <input id="invite-name-input" data-testid="invite-name-input" type="text" maxlength="24"
+                   placeholder="Ej. Luis" value="${esc(this.savedName)}" />
+          </div>
+          <button id="btn-accept-invite" data-testid="btn-accept-invite" class="btn btn-primary" style="width:100%;padding:12px;">
+            ⚔️ Unirme a la Sala ${esc(code)}
+          </button>
+        `
+        }
+
+        <div style="margin-top:14px;text-align:center;">
+          <button id="btn-invite-to-lobby" class="btn">← Ir al menú principal</button>
+        </div>
+      </div>
+    `;
+
+    const acceptBtn = this.root.querySelector('#btn-accept-invite');
+    if (acceptBtn) {
+      acceptBtn.addEventListener('click', () => {
+        const val = (this.root.querySelector('#invite-name-input').value || '').trim() || 'Colono';
+        this.savedName = val;
+        localStorage.setItem('catan_player_name', val);
+        this.cb.onJoinRoom(code, val);
+      });
+    }
+    this.root.querySelector('#btn-invite-to-lobby').addEventListener('click', () => {
+      if (window.location.search) window.history.replaceState({}, '', '/');
+      this.prefillCode = '';
+      this.renderLanding();
+    });
+  }
+
   renderWaitingRoom(room, selfId) {
     this.show();
     const isHost = room.host_id === selfId;
     const occupiedCount = room.seats.filter((s) => s.player_id).length;
     const canStart = isHost && occupiedCount >= 3;
-    const inviteUrl = `${window.location.origin}/?room=${encodeURIComponent(room.code)}`;
+    const inviteUrl = buildInviteUrl(room.code, this.lanIp);
 
     const seatsHtml = room.seats
       .map((s) => {
@@ -206,13 +323,16 @@ export class LobbyUI {
         </div>
 
         <div class="room-code-box">
-          <div>
+          <div style="min-width:0;flex:1;">
             <div class="field-label">Código de sala</div>
             <div class="room-code-val" data-testid="waiting-room-code">${esc(room.code)}</div>
+            <div class="seat-meta" data-testid="invite-url-preview" style="margin-top:4px;word-break:break-all;user-select:text;">
+              🔗 ${esc(inviteUrl)}
+            </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button id="btn-copy-code" class="btn">📋 Copiar Código</button>
-            <button id="btn-copy-link" class="btn">🔗 Copiar Enlace</button>
+            <button id="btn-copy-code" data-testid="btn-copy-code" class="btn">📋 Copiar Código</button>
+            <button id="btn-copy-link" data-testid="btn-copy-link" class="btn btn-primary">🔗 Copiar Enlace</button>
           </div>
         </div>
 
@@ -260,13 +380,19 @@ export class LobbyUI {
       </div>
     `;
 
-    this.root.querySelector('#btn-copy-code').addEventListener('click', () => {
-      navigator.clipboard?.writeText(room.code).catch(() => {});
-      this.cb.onToast?.(`Código ${room.code} copiado`);
+    this.root.querySelector('#btn-copy-code').addEventListener('click', async () => {
+      const ok = await copyToClipboard(room.code);
+      this.cb.onToast?.(
+        ok ? `Código ${room.code} copiado` : `Copia manualmente el código: ${room.code}`,
+        !ok
+      );
     });
-    this.root.querySelector('#btn-copy-link').addEventListener('click', () => {
-      navigator.clipboard?.writeText(inviteUrl).catch(() => {});
-      this.cb.onToast?.('Enlace de invitación copiado');
+    this.root.querySelector('#btn-copy-link').addEventListener('click', async () => {
+      const ok = await copyToClipboard(inviteUrl);
+      this.cb.onToast?.(
+        ok ? `Enlace de invitación copiado (${room.code})` : `Copia manualmente el enlace mostrado arriba`,
+        !ok
+      );
     });
     this.root.querySelector('#btn-leave-room').addEventListener('click', () => {
       this.cb.onLeaveRoom();

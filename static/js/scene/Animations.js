@@ -74,6 +74,28 @@ export class AnimationQueue {
     this.lastGameView = gameView;
   }
 
+  clear() {
+    this.queue = [];
+    this.processing = false;
+    if (this.diceCtrl && this.diceCtrl.cancel) {
+      this.diceCtrl.cancel();
+    }
+    for (const fx of this.effects) {
+      try {
+        if (fx.cleanup) fx.cleanup();
+      } catch {
+        // Ignore cleanup errors on leave
+      }
+    }
+    this.effects = [];
+    while (this.fxGroup.children.length > 0) {
+      this.fxGroup.remove(this.fxGroup.children[0]);
+    }
+    if (this.labelContainer) {
+      this.labelContainer.innerHTML = '';
+    }
+  }
+
   enqueue(events) {
     if (!events || events.length === 0) return;
     for (const ev of events) {

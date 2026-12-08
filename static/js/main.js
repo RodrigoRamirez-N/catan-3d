@@ -24,6 +24,7 @@ class CatanApp {
     this.gameState = null;
     this.buildMode = null;
     this.victoryShown = false;
+    this._inHistoryRoom = false;
 
     this.audio = new SoundFX();
 
@@ -88,7 +89,7 @@ class CatanApp {
       onOpenCosts: () => this.modals.openCosts(),
       onOpenHostControls: () => this.modals.openHostControls(this.roomState),
       onResumeRoom: () => this._send({ type: 'resume_room' }),
-      onLeaveRoom: () => this._leaveRoom(),
+      onLeaveRoom: () => this._requestLeaveRoom(),
     });
 
     this.modals = new ModalsUI(document.getElementById('modal-root'), {
@@ -110,16 +111,30 @@ class CatanApp {
     });
 
     this.hud.setFlags({ quality: this.sceneCtrl.quality, muted: this.audio.muted });
+    window.addEventListener('popstate', () => this._onBrowserBack());
     this._boot();
   }
 
   async _boot() {
     const params = new URLSearchParams(window.location.search);
-    const urlRoom = params.get('room');
+    const urlRoom = (params.get('room') || '').trim().toUpperCase();
     const savedRaw = localStorage.getItem(SESSION_KEY);
 
-    // Paint lobby immediately if no saved session so UI is instant (<50ms)
-    if (!savedRaw || urlRoom) {
+    // Fetch server LAN IP so invite URLs work across Wi-Fi even when host opens localhost
+    fetch('/api/server-info')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((info) => {
+        if (info?.lan_ip) {
+          this.lobby.setLanIp(info.lan_ip);
+          if (this.roomState && !this.gameState) {
+            this.lobby.renderWaitingRoom(this.roomState, this.session?.player_id);
+          }
+        }
+      })
+      .catch(() => {});
+
+    // Paint lobby immediately if no saved session & not opening a direct invite
+    if (!savedRaw && !urlRoom) {
       this.lobby.renderLanding();
     }
 
@@ -133,13 +148,46 @@ class CatanApp {
       })
       .catch(() => {});
 
-    // Attempt auto-reconnect if a saved session exists and URL doesn't explicitly request joining another room
-    if (savedRaw && !urlRoom) {
+    // Dedicated Direct Invite screen when opening /?room=ISLA-XXXX
+    if (urlRoom) {
+      if (savedRaw) {
+        try {
+          const saved = JSON.parse(savedRaw);
+          if (saved.room_code === urlRoom) {
+            const check = await fetch(`/api/rooms/${encodeURIComponent(urlRoom)}`);
+            if (check.ok) {
+              this.session = saved;
+              this._pushRoomHistory(urlRoom);
+              this._connectWS();
+              return;
+            }
+          }
+        } catch {
+          // Fall through to invite card
+        }
+      }
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(urlRoom)}`);
+        if (res.ok) {
+          const summary = await res.json();
+          this.lobby.renderInviteJoin(summary, urlRoom);
+        } else {
+          this.lobby.renderInviteJoin(null, urlRoom, `No se encontró la sala ${urlRoom}.`);
+        }
+      } catch {
+        this.lobby.renderInviteJoin(null, urlRoom, 'No se pudo consultar la sala en el servidor.');
+      }
+      return;
+    }
+
+    // Attempt auto-reconnect if a saved session exists
+    if (savedRaw) {
       try {
         const saved = JSON.parse(savedRaw);
         const check = await fetch(`/api/rooms/${encodeURIComponent(saved.room_code)}`);
         if (check.ok) {
           this.session = saved;
+          this._pushRoomHistory(saved.room_code);
           this._connectWS();
           return;
         }
@@ -148,6 +196,47 @@ class CatanApp {
       }
       localStorage.removeItem(SESSION_KEY);
       this.lobby.renderLanding();
+    }
+  }
+
+  _pushRoomHistory(code) {
+    if (!this._inHistoryRoom) {
+      window.history.pushState({ catanView: 'room', code }, '', window.location.pathname);
+      this._inHistoryRoom = true;
+    }
+  }
+
+  _onBrowserBack() {
+    if (this.modals.currentModal) {
+      if (this.modals.dismissible) {
+        this.modals.close();
+      }
+      if (this.session) {
+        this._inHistoryRoom = false;
+        this._pushRoomHistory(this.session.room_code);
+      }
+      return;
+    }
+    if (!this.session) {
+      this._inHistoryRoom = false;
+      this.lobby.renderLanding();
+      return;
+    }
+    if (!this.gameState || this.gameState.phase === 'GAME_OVER') {
+      this._inHistoryRoom = false;
+      this._leaveRoom();
+      return;
+    }
+    this._inHistoryRoom = false;
+    this._pushRoomHistory(this.session.room_code);
+    this.modals.openConfirmLeave(() => this._leaveRoom());
+  }
+
+  _requestLeaveRoom() {
+    if (this.gameState && this.gameState.phase !== 'GAME_OVER') {
+      this.modals.openConfirmLeave(() => this._leaveRoom());
+    } else {
+      this._leaveRoom();
     }
   }
 
@@ -178,6 +267,7 @@ class CatanApp {
         player_id: data.player_id,
         player_token: data.player_token,
       });
+      this._pushRoomHistory(data.room_code);
       this._connectWS();
     } catch {
       this.toast('No se pudo conectar con el servidor', true);
@@ -202,6 +292,7 @@ class CatanApp {
         player_id: data.player_id,
         player_token: data.player_token,
       });
+      this._pushRoomHistory(data.room_code);
       this._connectWS();
     } catch {
       this.toast('No se pudo conectar con el servidor', true);
@@ -215,7 +306,15 @@ class CatanApp {
 
   _leaveRoom() {
     clearTimeout(this.reconnectTimer);
+    const leavingWaitingRoom = Boolean(this.roomState && !this.gameState);
     if (this.ws) {
+      if (leavingWaitingRoom && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({ type: 'leave_room' }));
+        } catch {
+          // Ignore send failures on closing
+        }
+      }
       this.ws.onclose = null;
       this.ws.close();
       this.ws = null;
@@ -225,6 +324,8 @@ class CatanApp {
     this.gameState = null;
     this.buildMode = null;
     this.victoryShown = false;
+    this._inHistoryRoom = false;
+    this.animQueue.clear();
     this.sceneCtrl.stopVictoryOrbit();
     this.sceneCtrl.clearInteractiveTargets();
     this.piecesCtrl.clearAll();

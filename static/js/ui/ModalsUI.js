@@ -22,28 +22,42 @@ export class ModalsUI {
   constructor(rootEl, callbacks) {
     this.root = rootEl;
     this.cb = callbacks;
-    this.currentModal = null; // 'discard' | 'steal' | 'trade' | 'counter' | 'yop' | 'monopoly' | 'costs' | 'host' | 'victory' | null
+    this.currentModal = null; // 'discard' | 'steal' | 'trade' | 'counter' | 'yop' | 'monopoly' | 'costs' | 'host' | 'victory' | 'confirm_leave' | null
+    this.dismissible = true;
+    this._onKeyDown = (e) => {
+      if (e.key === 'Escape' && this.currentModal && this.dismissible) {
+        e.preventDefault();
+        this.close();
+      }
+    };
   }
 
   close() {
     this.currentModal = null;
+    this.dismissible = true;
+    window.removeEventListener('keydown', this._onKeyDown);
     this.root.classList.add('hidden');
     this.root.innerHTML = '';
+    this.root.onclick = null;
   }
 
   _open(name, html, dismissible = true) {
     this.currentModal = name;
+    this.dismissible = dismissible;
     this.root.classList.remove('hidden');
     this.root.innerHTML = `<div class="panel modal-card">${html}</div>`;
+    window.removeEventListener('keydown', this._onKeyDown);
     if (dismissible) {
+      window.addEventListener('keydown', this._onKeyDown);
       this.root.onclick = (e) => {
         if (e.target === this.root) this.close();
       };
     } else {
       this.root.onclick = null;
     }
-    const closeBtn = this.root.querySelector('[data-close-modal]');
-    if (closeBtn) closeBtn.addEventListener('click', () => this.close());
+    this.root.querySelectorAll('[data-close-modal]').forEach((btn) => {
+      btn.addEventListener('click', () => this.close());
+    });
   }
 
   // 1. Mandatory 7-Discard Modal
@@ -152,33 +166,45 @@ export class ModalsUI {
     );
   }
 
-  // 3. Trade Modal (Maritime Bank/Ports + P2P Players)
+  // 3. Trade Modal (Maritime Bank/Ports — zero pre-selection — + P2P Players)
   openTrade(game, selfId) {
     const priv = game.private_self;
     if (!priv) return;
     let tab = 'bank';
-    let bankGive = RESOURCES.find((r) => (priv.resources[r.id] || 0) >= priv.maritime_rates[r.id])?.id || 'wood';
-    let bankRecv = RESOURCES.find((r) => r.id !== bankGive)?.id || 'ore';
+    let bankGive = null;
+    let bankRecv = null;
 
     const p2pGive = { wood: 0, brick: 0, sheep: 0, wheat: 0, ore: 0 };
     const p2pWant = { wood: 0, brick: 0, sheep: 0, wheat: 0, ore: 0 };
     let targetMode = 'all';
 
+    const labelOf = (id) => RESOURCES.find((r) => r.id === id)?.label || id;
+
     const renderBody = () => {
       let body = '';
       if (tab === 'bank') {
-        const rate = priv.maritime_rates[bankGive];
-        const canBank = (priv.resources[bankGive] || 0) >= rate && (game.bank[bankRecv] || 0) >= 1 && bankGive !== bankRecv;
+        const rate = bankGive ? priv.maritime_rates[bankGive] : null;
+        const canBank = Boolean(
+          bankGive &&
+            bankRecv &&
+            bankGive !== bankRecv &&
+            (priv.resources[bankGive] || 0) >= rate &&
+            (game.bank[bankRecv] || 0) >= 1
+        );
+        const ctaText = canBank
+          ? `⚓ Cambiar ${rate} ${labelOf(bankGive)} → 1 ${labelOf(bankRecv)}`
+          : '⚓ Selecciona qué entregas y qué recibes';
+
         body = `
-          <p class="seat-meta" style="margin-bottom:10px;">Tus puertos reducen automáticamente el costo (4:1 base · 3:1 puerto genérico · 2:1 puerto especializado).</p>
-          <div class="field-label">Entregas a la banca:</div>
+          <p class="seat-meta" style="margin-bottom:10px;">Elige manualmente qué entregas y qué recibes (4:1 base · 3:1 puerto genérico · 2:1 puerto especializado).</p>
+          <div class="field-label">1. Entregas a la banca:</div>
           <div class="stepper-grid">
             ${RESOURCES.map((r) => {
               const rt = priv.maritime_rates[r.id];
               const ok = (priv.resources[r.id] || 0) >= rt;
               const sel = bankGive === r.id;
               return `
-                <button class="btn ${sel ? 'btn-active-mode' : ''}" data-bgive="${r.id}" style="flex-direction:column;padding:8px 4px;${ok ? '' : 'opacity:0.45;'}">
+                <button class="btn ${sel ? 'btn-active-mode' : ''}" data-bgive="${r.id}" ${ok ? '' : 'disabled'} style="flex-direction:column;padding:8px 4px;">
                   <span>${r.icon}</span>
                   <span style="font-size:0.74rem;">${r.label}</span>
                   <span class="seat-meta">${rt}:1 (${priv.resources[r.id] || 0})</span>
@@ -186,7 +212,7 @@ export class ModalsUI {
               `;
             }).join('')}
           </div>
-          <div class="field-label">Recibes 1 carta de la banca:</div>
+          <div class="field-label">2. Recibes 1 carta de la banca:</div>
           <div class="stepper-grid">
             ${RESOURCES.map((r) => {
               const sel = bankRecv === r.id;
@@ -201,9 +227,9 @@ export class ModalsUI {
             }).join('')}
           </div>
           <div class="modal-footer">
-            <button class="btn" data-close-modal>Cerrar</button>
-            <button id="btn-do-bank-trade" class="btn btn-primary" ${canBank ? '' : 'disabled'}>
-              ⚓ Cambiar ${rate} por 1
+            <button class="btn" data-close-modal data-testid="btn-modal-close">Cerrar</button>
+            <button id="btn-do-bank-trade" data-testid="btn-do-bank-trade" class="btn btn-primary" ${canBank ? '' : 'disabled'}>
+              ${esc(ctaText)}
             </button>
           </div>
         `;
@@ -282,20 +308,21 @@ export class ModalsUI {
       if (tab === 'bank') {
         this.root.querySelectorAll('[data-bgive]').forEach((b) =>
           b.addEventListener('click', () => {
-            bankGive = b.dataset.bgive;
-            if (bankRecv === bankGive) {
-              bankRecv = RESOURCES.find((r) => r.id !== bankGive).id;
+            bankGive = bankGive === b.dataset.bgive ? null : b.dataset.bgive;
+            if (bankGive && bankRecv === bankGive) {
+              bankRecv = null;
             }
             renderBody();
           })
         );
         this.root.querySelectorAll('[data-brecv]').forEach((b) =>
           b.addEventListener('click', () => {
-            bankRecv = b.dataset.brecv;
+            bankRecv = bankRecv === b.dataset.brecv ? null : b.dataset.brecv;
             renderBody();
           })
         );
         this.root.querySelector('#btn-do-bank-trade').addEventListener('click', () => {
+          if (!bankGive || !bankRecv) return;
           this.close();
           this.cb.onBankTrade(bankGive, bankRecv, 1);
         });
@@ -607,5 +634,30 @@ export class ModalsUI {
         this.cb.onRematch();
       });
     }
+  }
+
+  // 10. Confirm Leaving Active Match
+  openConfirmLeave(onConfirm) {
+    this._open(
+      'confirm_leave',
+      `
+      <div class="modal-header">
+        <h2 class="modal-title">🚪 ¿Salir de la partida?</h2>
+        <button class="btn btn-icon" data-close-modal>✕</button>
+      </div>
+      <p class="seat-meta" style="line-height:1.5;margin-bottom:14px;">
+        Al salir al Lobby cerrarás tu sesión en esta partida. Si solo necesitas refrescar la conexión, recarga la página para reconectarte automáticamente.
+      </p>
+      <div class="modal-footer">
+        <button class="btn" data-close-modal data-testid="btn-stay-game">Seguir jugando</button>
+        <button id="btn-confirm-leave" data-testid="btn-confirm-leave" class="btn btn-danger">🚪 Salir al Lobby</button>
+      </div>
+      `,
+      true
+    );
+    this.root.querySelector('#btn-confirm-leave').addEventListener('click', () => {
+      this.close();
+      if (onConfirm) onConfirm();
+    });
   }
 }
