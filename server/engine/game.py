@@ -93,6 +93,8 @@ class CatanGame:
         self.steal_candidates: list[str] = []
 
         self.last_dice: tuple[int, int] | None = None
+        self.dice_counts: dict[int, int] = {n: 0 for n in range(2, 13)}
+        self.total_rolls: int = 0
         self.dev_card_played_this_turn: bool = False
         self.free_roads_remaining: int = 0
 
@@ -426,6 +428,8 @@ class CatanGame:
 
         total = d1 + d2
         self.last_dice = (d1, d2)
+        self.dice_counts[total] = self.dice_counts.get(total, 0) + 1
+        self.total_rolls += 1
         self._emit(
             "dice_rolled",
             {"player_id": player_id, "d1": d1, "d2": d2, "total": total},

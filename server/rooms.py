@@ -407,6 +407,43 @@ class RoomManager:
                     await self._broadcast_state(room, events=[])
                     return
 
+                if msg_type == "leave_room":
+                    if room.game is not None:
+                        raise ActionError(
+                            "GAME_IN_PROGRESS",
+                            "No puedes liberar el asiento una vez iniciada la partida.",
+                        )
+                    seat = room.seat_by_player_id(player_id)
+                    if seat is not None and not seat.is_bot:
+                        idx = seat.seat_index
+                        disc_task = room.disconnect_tasks.pop(player_id, None)
+                        if disc_task is not None and not disc_task.done():
+                            disc_task.cancel()
+                        ws_leaving = room.sockets.pop(player_id, None)
+                        room.seats[idx] = Seat(seat_index=idx)
+                        remaining_humans = [
+                            s
+                            for s in room.seats[: room.max_players]
+                            if s.player_id is not None and not s.is_bot
+                        ]
+                        if not remaining_humans:
+                            self.rooms.pop(room.code, None)
+                        else:
+                            if room.host_id == player_id:
+                                connected_humans = [s for s in remaining_humans if s.connected]
+                                room.host_id = (
+                                    connected_humans[0].player_id
+                                    if connected_humans
+                                    else remaining_humans[0].player_id
+                                )
+                            await self._broadcast_state(room, events=[])
+                        if ws_leaving is not None:
+                            try:
+                                await ws_leaving.close(code=1000, reason="Salió de la sala")
+                            except Exception:
+                                pass
+                    return
+
                 if msg_type == "start_game":
                     self._require_host(room, player_id)
                     if room.game is not None:
@@ -689,6 +726,8 @@ class RoomManager:
             async with room.lock:
                 g = room.game
                 if g is None or g.phase == "GAME_OVER" or room.paused:
+                    return
+                if room.mode == "solo" and not room.sockets:
                     return
 
                 acted = False

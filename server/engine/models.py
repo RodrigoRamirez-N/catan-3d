@@ -258,6 +258,10 @@ def serialize_player_view(game: CatanGame, viewer_id: str | None) -> dict[str, A
         "turn_order": list(game.turn_order),
         "current_player_id": game.current_player_id,
         "last_dice": list(game.last_dice) if game.last_dice else None,
+        "dice_stats": {
+            "counts": {str(n): game.dice_counts.get(n, 0) for n in range(2, 13)},
+            "total_rolls": game.total_rolls,
+        },
         "robber_hex": game.robber_hex,
         "robber_return_phase": game.robber_return_phase,
         "free_roads_remaining": game.free_roads_remaining,

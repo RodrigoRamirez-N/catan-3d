@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -31,6 +32,15 @@ class CreateRoomRequest(BaseModel):
 
 class JoinRoomRequest(BaseModel):
     name: str = Field(default="Colono", max_length=24)
+
+
+def _detect_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
 
 
 def create_app(
@@ -70,6 +80,10 @@ def create_app(
     @app.get("/api/preview-board")
     async def api_preview_board():
         return generate_board("classic", "classic", seed=1).to_dict()
+
+    @app.get("/api/server-info")
+    async def api_server_info():
+        return {"lan_ip": _detect_lan_ip()}
 
     @app.post("/api/rooms")
     async def api_create_room(req: CreateRoomRequest):

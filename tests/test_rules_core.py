@@ -266,3 +266,28 @@ def test_off_turn_10vp_from_longest_road_wins_on_own_turn():
     # Now pA's turn starts -> pA wins IMMEDIATELY!
     assert g.phase == "GAME_OVER"
     assert g.winner_id == pA
+
+
+def test_dice_stats_track_all_rolls_and_serialize():
+    g = CatanGame(_make_players(3), board_mode="classic", harbor_mode="classic", seed=29)
+    _complete_setup(g)
+    p0, p1, p2 = g.turn_order
+    # Keep hands <= 7 so roll 7 skips DISCARD cleanly
+    for p in g.players:
+        p.resources = {r: 0 for r in RESOURCES}
+
+    g.roll_dice(p0, forced_roll=(3, 3))  # 6
+    g.end_turn(p0)
+    g.roll_dice(p1, forced_roll=(4, 3))  # 7
+    other_hex = next(h.id for h in g.board.hexes if h.id != g.robber_hex)
+    g.move_robber(p1, other_hex)
+    g.end_turn(p1)
+    g.roll_dice(p2, forced_roll=(5, 1))  # 6
+
+    view = g.get_player_view(p0)
+    stats = view["dice_stats"]
+    assert stats["total_rolls"] == 3
+    assert stats["counts"]["6"] == 2
+    assert stats["counts"]["7"] == 1
+    for n in (2, 3, 4, 5, 8, 9, 10, 11, 12):
+        assert stats["counts"][str(n)] == 0

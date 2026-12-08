@@ -387,3 +387,70 @@ def test_malformed_ws_payload_returns_error_without_dropping_socket():
                     paused = True
                     break
             assert paused is True
+
+
+def test_leave_room_in_waiting_room_frees_seat_transfers_host_and_deletes_empty():
+    """Review Focus #3: Leaving waiting room frees seat, transfers host, and deletes empty room."""
+    app = _make_app()
+    with TestClient(app) as client:
+        d1 = client.post(
+            "/api/rooms",
+            json={"host_name": "Host", "mode": "multiplayer", "max_players": 3},
+        ).json()
+        code, p1_id, p1_tok = d1["room_code"], d1["player_id"], d1["player_token"]
+        d2 = client.post(f"/api/rooms/{code}/join", json={"name": "Guest"}).json()
+        p2_id, p2_tok = d2["player_id"], d2["player_token"]
+
+        with client.websocket_connect(f"/ws/{code}?token={p2_tok}") as ws2:
+            _recv_snapshot(ws2)
+            with client.websocket_connect(f"/ws/{code}?token={p1_tok}") as ws1:
+                _recv_snapshot(ws1)
+                _recv_snapshot(ws2)
+                # Host voluntarily leaves waiting room
+                ws1.send_json({"type": "leave_room"})
+                transferred = False
+                for _ in range(10):
+                    snap = _recv_snapshot(ws2)
+                    if snap["room"]["host_id"] == p2_id and snap["room"]["seats"][0]["player_id"] is None:
+                        transferred = True
+                        break
+                assert transferred is True
+
+            # Seat 0 is now genuinely open for a new player!
+            d3 = client.post(f"/api/rooms/{code}/join", json={"name": "Nuevo"}).json()
+            p3_tok = d3["player_token"]
+            assert d3["room"]["seats"][0]["name"] == "Nuevo"
+
+            with client.websocket_connect(f"/ws/{code}?token={p3_tok}") as ws3:
+                _recv_snapshot(ws3)
+                ws3.send_json({"type": "leave_room"})
+            ws2.send_json({"type": "leave_room"})
+            time.sleep(0.1)
+
+        # No humans left -> room deleted cleanly!
+        assert client.get(f"/api/rooms/{code}").status_code == 404
+
+
+def test_leave_room_rejected_after_game_started_and_server_info_endpoint():
+    app = _make_app()
+    with TestClient(app) as client:
+        info = client.get("/api/server-info")
+        assert info.status_code == 200
+        assert isinstance(info.json().get("lan_ip"), str) and len(info.json()["lan_ip"]) > 0
+
+        d1 = client.post(
+            "/api/rooms",
+            json={"host_name": "Solo", "mode": "solo", "max_players": 3},
+        ).json()
+        code, tok = d1["room_code"], d1["player_token"]
+
+        with client.websocket_connect(f"/ws/{code}?token={tok}") as ws:
+            _recv_snapshot(ws)
+            ws.send_json({"type": "leave_room"})
+            err = None
+            for _ in range(10):
+                m = ws.receive_json()
+                if m["type"] == "error":
+                    err = m
+                    break
+            assert err is not None and err["code"] == "GAME_IN_PROGRESS"
