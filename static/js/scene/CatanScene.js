@@ -247,12 +247,21 @@ export class CatanScene {
   }
 
   setInteractiveTargets(mode, ids, colorHex) {
+    this._selectedTouchHit = null;
     if (this.piecesCtrl) {
       this.piecesCtrl.showTargets(mode, ids, colorHex);
     }
   }
 
+  setMultiInteractiveTargets(groups, colorHex) {
+    this._selectedTouchHit = null;
+    if (this.piecesCtrl) {
+      this.piecesCtrl.showMultiTargets(groups, colorHex);
+    }
+  }
+
   clearInteractiveTargets() {
+    this._selectedTouchHit = null;
     if (this.piecesCtrl) {
       this.piecesCtrl.clearTargets();
     }
@@ -262,35 +271,72 @@ export class CatanScene {
     window.addEventListener('resize', () => this._onResize());
 
     this.canvas.addEventListener('pointerdown', (e) => {
-      this._downPos = { x: e.clientX, y: e.clientY };
+      this._downPos = { x: e.clientX, y: e.clientY, pointerType: e.pointerType };
       this._camLerp = null;
       this._celebrating = false;
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
       if (!this.piecesCtrl || !this.piecesCtrl.hasActiveTargets()) {
         this.canvas.style.cursor = 'grab';
+        if (this.callbacks.onTargetHover) this.callbacks.onTargetHover(null, e.clientX, e.clientY);
         return;
       }
       const hit = this._pickTarget(e.clientX, e.clientY);
-      this.piecesCtrl.setHoveredTarget(hit ? hit.id : null);
+      this.piecesCtrl.setHoveredTarget(hit);
       this.canvas.style.cursor = hit ? 'pointer' : 'grab';
       if (this.callbacks.onTargetHover) {
-        this.callbacks.onTargetHover(hit);
+        this.callbacks.onTargetHover(hit, e.clientX, e.clientY);
       }
+    });
+
+    this.canvas.addEventListener('pointerleave', () => {
+      if (this.piecesCtrl) this.piecesCtrl.setHoveredTarget(null);
+      if (this.callbacks.onTargetHover) this.callbacks.onTargetHover(null, 0, 0);
     });
 
     this.canvas.addEventListener('pointerup', (e) => {
       if (!this._downPos) return;
       const dist = Math.hypot(e.clientX - this._downPos.x, e.clientY - this._downPos.y);
+      const pType = e.pointerType || this._downPos.pointerType || 'mouse';
       this._downPos = null;
       if (dist > 8) return; // Was an orbit drag, not a tap/click
       if (!this.piecesCtrl || !this.piecesCtrl.hasActiveTargets()) return;
       const hit = this._pickTarget(e.clientX, e.clientY);
-      if (hit && this.callbacks.onTargetClick) {
-        this.callbacks.onTargetClick(hit);
-      }
+      this.handlePointerSelectOrConfirm(hit, pType);
     });
+  }
+
+  handlePointerSelectOrConfirm(hit, pointerType = 'mouse') {
+    if (!hit) {
+      if (this._selectedTouchHit) {
+        this._selectedTouchHit = null;
+        this.piecesCtrl?.setSelectedTarget(null);
+        this.callbacks.onTargetSelect?.(null);
+      }
+      return;
+    }
+
+    const isBuildable = hit.targetMode === 'road' || hit.targetMode === 'settlement' || hit.targetMode === 'city';
+    if (pointerType === 'touch' && isBuildable) {
+      const prev = this._selectedTouchHit;
+      if (prev && prev.targetMode === hit.targetMode && prev.id === hit.id) {
+        this._selectedTouchHit = null;
+        this.piecesCtrl?.setSelectedTarget(null);
+        this.callbacks.onTargetSelect?.(null);
+        this.callbacks.onTargetClick?.(hit);
+      } else {
+        this._selectedTouchHit = hit;
+        this.piecesCtrl?.setSelectedTarget(hit);
+        this.callbacks.onTargetSelect?.(hit);
+      }
+      return;
+    }
+
+    this._selectedTouchHit = null;
+    this.piecesCtrl?.setSelectedTarget(null);
+    this.callbacks.onTargetClick?.(hit);
   }
 
   _pickTarget(clientX, clientY) {
@@ -300,10 +346,14 @@ export class CatanScene {
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const meshes = this.piecesCtrl.getTargetColliders();
     const hits = this.raycaster.intersectObjects(meshes, false);
-    if (hits.length > 0) {
-      return hits[0].object.userData; // { targetMode, id }
-    }
-    return null;
+    if (hits.length === 0) return null;
+
+    // Strict priority: vertex targets (settlement / city) beat road edges when both intersect
+    const vertexHit = hits.find(
+      (h) => h.object.userData.targetMode === 'settlement' || h.object.userData.targetMode === 'city'
+    );
+    if (vertexHit) return vertexHit.object.userData;
+    return hits[0].object.userData; // { targetMode, id }
   }
 
   _onResize() {

@@ -60,7 +60,7 @@ function phaseText(game, selfId) {
     case 'ROAD_BUILDING':
       return { title: `${who} · Carreteras Gratis`, sub: isMe ? `Coloca ${game.free_roads_remaining} camino(s) gratis en el tablero` : 'Construyendo carreteras gratis...' };
     case 'MAIN':
-      return { title: `${who} · Turno ${game.turn_number}`, sub: isMe ? 'Construye, comercia, juega desarrollo o termina turno' : 'Decidiendo construcciones y comercio...' };
+      return { title: `${who} · Turno ${game.turn_number}`, sub: isMe ? 'Haz clic directo en los marcadores del tablero para construir, comercia o termina turno' : 'Decidiendo construcciones y comercio...' };
     case 'GAME_OVER': {
       const win = game.players.find((p) => p.id === game.winner_id);
       return { title: `🏆 ¡Victoria de ${win ? win.name : ''}!`, sub: 'Partida finalizada (10+ Puntos de Victoria)' };
@@ -83,7 +83,7 @@ export class HudUI {
 
     this.logCollapsed = true;
     this.logEntries = [];
-    this.buildMode = null; // 'road' | 'settlement' | 'city' | null
+    this.guidesVisible = true;
     this.quality = 'epic';
     this.muted = false;
     this._tradeTimerInterval = null;
@@ -97,8 +97,8 @@ export class HudUI {
     this.root.classList.add('hidden');
   }
 
-  setBuildMode(mode) {
-    this.buildMode = mode;
+  setGuidesVisible(visible) {
+    this.guidesVisible = !!visible;
   }
 
   setFlags({ quality, muted }) {
@@ -226,7 +226,7 @@ export class HudUI {
         <button class="btn btn-icon" id="btn-mute" title="Sonido">${this.muted ? '🔇' : '🔊'}</button>
         <button class="btn btn-icon" id="btn-costs" title="Costos y reglas">📖</button>
         ${isHost ? `<button class="btn btn-icon" id="btn-host-ctrl" title="Control de sala / pausa">⚙️</button>` : ''}
-        <button class="btn btn-icon btn-danger" id="btn-exit-game" title="Volver al Lobby">🚪</button>
+        <button class="btn btn-icon btn-danger" id="btn-exit-game" data-testid="btn-exit-game" title="Volver al Lobby">🚪 Salir</button>
       </div>
     `;
 
@@ -435,9 +435,11 @@ export class HudUI {
 
     const targets = priv.legal_targets || {};
     const isMainMine = game.phase === 'MAIN' && game.current_player_id === selfId && !room.paused;
-    const canRoad = isMainMine && (targets.road_edges || []).length > 0;
-    const canSettle = isMainMine && (targets.settlement_vertices || []).length > 0;
-    const canCity = isMainMine && (targets.city_vertices || []).length > 0;
+    const anyBuildable =
+      isMainMine &&
+      ((targets.road_edges || []).length > 0 ||
+        (targets.settlement_vertices || []).length > 0 ||
+        (targets.city_vertices || []).length > 0);
 
     const actionsHtml = `
       <div class="panel action-dock">
@@ -446,21 +448,15 @@ export class HudUI {
             ? `<button id="btn-roll" data-testid="btn-roll" class="btn btn-primary">🎲 Tirar Dados</button>`
             : ''
         }
-        <button id="btn-build-road" data-testid="btn-build-road"
-                class="btn ${this.buildMode === 'road' ? 'btn-active-mode' : ''}"
-                ${canRoad ? '' : 'disabled'} title="Camino: 1 Madera + 1 Ladrillo">
-          🛣️ Camino
-        </button>
-        <button id="btn-build-settlement" data-testid="btn-build-settlement"
-                class="btn ${this.buildMode === 'settlement' ? 'btn-active-mode' : ''}"
-                ${canSettle ? '' : 'disabled'} title="Poblado: 1 Madera + 1 Ladrillo + 1 Lana + 1 Trigo">
-          🏠 Poblado
-        </button>
-        <button id="btn-build-city" data-testid="btn-build-city"
-                class="btn ${this.buildMode === 'city' ? 'btn-active-mode' : ''}"
-                ${canCity ? '' : 'disabled'} title="Ciudad: 2 Trigo + 3 Mineral">
-          🏰 Ciudad
-        </button>
+        ${
+          anyBuildable
+            ? `<button id="btn-toggle-guides" data-testid="btn-toggle-guides"
+                       class="btn ${this.guidesVisible ? 'btn-active-mode' : ''}"
+                       title="Mostrar u ocultar guías de construcción en el tablero">
+                 ${this.guidesVisible ? '👁️ Guías' : '🙈 Guías'}
+               </button>`
+            : ''
+        }
         <button id="btn-buy-dev" data-testid="btn-buy-dev" class="btn"
                 ${priv.can_buy_dev_card && !room.paused ? '' : 'disabled'}
                 title="Carta de Desarrollo: 1 Lana + 1 Trigo + 1 Mineral (${game.dev_deck_remaining} restantes)">
@@ -470,11 +466,6 @@ export class HudUI {
                 ${isMainMine ? '' : 'disabled'} title="Comerciar con Banca, Puertos o Jugadores">
           🤝 Comerciar
         </button>
-        ${
-          this.buildMode
-            ? `<button id="btn-cancel-mode" class="btn btn-danger">✕ Cancelar</button>`
-            : ''
-        }
         <button id="btn-end-turn" data-testid="btn-end-turn" class="btn btn-primary"
                 ${priv.can_end_turn && !room.paused ? '' : 'disabled'}>
           ✅ Fin de Turno
@@ -492,13 +483,10 @@ export class HudUI {
 
     const rollBtn = this.bottomEl.querySelector('#btn-roll');
     if (rollBtn) rollBtn.addEventListener('click', () => this.cb.onRollDice());
-    this.bottomEl.querySelector('#btn-build-road').addEventListener('click', () => this.cb.onToggleBuildMode('road'));
-    this.bottomEl.querySelector('#btn-build-settlement').addEventListener('click', () => this.cb.onToggleBuildMode('settlement'));
-    this.bottomEl.querySelector('#btn-build-city').addEventListener('click', () => this.cb.onToggleBuildMode('city'));
+    const guidesBtn = this.bottomEl.querySelector('#btn-toggle-guides');
+    if (guidesBtn) guidesBtn.addEventListener('click', () => this.cb.onToggleGuides());
     this.bottomEl.querySelector('#btn-buy-dev').addEventListener('click', () => this.cb.onBuyDevCard());
     this.bottomEl.querySelector('#btn-trade').addEventListener('click', () => this.cb.onOpenTrade());
-    const cancelBtn = this.bottomEl.querySelector('#btn-cancel-mode');
-    if (cancelBtn) cancelBtn.addEventListener('click', () => this.cb.onToggleBuildMode(null));
     this.bottomEl.querySelector('#btn-end-turn').addEventListener('click', () => this.cb.onEndTurn());
 
     this.bottomEl.querySelectorAll('[data-play-dev]').forEach((btn) => {

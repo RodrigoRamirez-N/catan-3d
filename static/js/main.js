@@ -22,9 +22,10 @@ class CatanApp {
 
     this.roomState = null;
     this.gameState = null;
-    this.buildMode = null;
+    this.guidesVisible = true;
     this.victoryShown = false;
     this._inHistoryRoom = false;
+    this.hoverTipEl = document.getElementById('board-hover-tip');
 
     this.audio = new SoundFX();
 
@@ -32,6 +33,8 @@ class CatanApp {
     const canvas = document.getElementById('catan-canvas');
     this.sceneCtrl = new CatanScene(canvas, {
       onTargetClick: (hit) => this._onBoardTargetClick(hit),
+      onTargetHover: (hit, cx, cy) => this._renderHoverTip(hit, cx, cy, false),
+      onTargetSelect: (hit) => this._renderHoverTip(hit, 0, 0, true),
     });
     this.piecesCtrl = new PiecesBuilder(this.sceneCtrl.scene);
     this.diceCtrl = new Dice3D(this.sceneCtrl.scene);
@@ -68,10 +71,10 @@ class CatanApp {
 
     this.hud = new HudUI({
       onRollDice: () => { this.audio.play('click'); this._send({ type: 'roll_dice' }); },
-      onToggleBuildMode: (mode) => this._toggleBuildMode(mode),
+      onToggleGuides: () => this._toggleGuides(),
       onBuyDevCard: () => { this.audio.play('click'); this._send({ type: 'buy_dev_card' }); },
       onOpenTrade: () => { this.audio.play('click'); this.modals.openTrade(this.gameState, this.session?.player_id); },
-      onEndTurn: () => { this.audio.play('click'); this._toggleBuildMode(null); this._send({ type: 'end_turn' }); },
+      onEndTurn: () => { this.audio.play('click'); this._hideHoverTip(); this._send({ type: 'end_turn' }); },
       onPlayDevCard: (kind) => this._handlePlayDevCard(kind),
       onCancelTrade: () => this._send({ type: 'cancel_trade' }),
       onConfirmTrade: (offerId, partnerId, useCounter) =>
@@ -322,7 +325,9 @@ class CatanApp {
     this.session = null;
     this.roomState = null;
     this.gameState = null;
-    this.buildMode = null;
+    this.guidesVisible = true;
+    this.hud.setGuidesVisible(true);
+    this._hideHoverTip();
     this.victoryShown = false;
     this._inHistoryRoom = false;
     this.animQueue.clear();
@@ -417,15 +422,13 @@ class CatanApp {
       (prevPhase === 'GAME_OVER' && this.gameState.phase.startsWith('SETUP_'));
     if (isFreshMatch) {
       this.hud.resetLog();
+      this.guidesVisible = true;
+      this.hud.setGuidesVisible(true);
       this.sceneCtrl.stopVictoryOrbit();
       this.victoryShown = false;
     }
 
     this.lobby.hide();
-    if (this.gameState.phase !== 'MAIN') {
-      this.buildMode = null;
-      this.hud.setBuildMode(null);
-    }
     if (this.gameState.phase !== 'GAME_OVER') {
       this.victoryShown = false;
     }
@@ -455,6 +458,7 @@ class CatanApp {
   }
 
   _syncInteractiveTargets() {
+    this._hideHoverTip();
     const g = this.gameState;
     const priv = g?.private_self;
     if (!g || !priv || this.roomState?.paused || g.current_player_id !== this.session?.player_id) {
@@ -470,14 +474,15 @@ class CatanApp {
       this.sceneCtrl.setInteractiveTargets('road', targets.road_edges, myColor);
     } else if (g.phase === 'MOVE_ROBBER') {
       this.sceneCtrl.setInteractiveTargets('robber', targets.robber_hexes, '#b84dff');
-    } else if (g.phase === 'MAIN' && this.buildMode) {
-      if (this.buildMode === 'road') {
-        this.sceneCtrl.setInteractiveTargets('road', targets.road_edges, myColor);
-      } else if (this.buildMode === 'settlement') {
-        this.sceneCtrl.setInteractiveTargets('settlement', targets.settlement_vertices, myColor);
-      } else if (this.buildMode === 'city') {
-        this.sceneCtrl.setInteractiveTargets('city', targets.city_vertices, myColor);
-      }
+    } else if (g.phase === 'MAIN' && this.guidesVisible) {
+      this.sceneCtrl.setMultiInteractiveTargets(
+        {
+          road: targets.road_edges || [],
+          settlement: targets.settlement_vertices || [],
+          city: targets.city_vertices || [],
+        },
+        myColor
+      );
     } else {
       this.sceneCtrl.clearInteractiveTargets();
     }
@@ -512,12 +517,91 @@ class CatanApp {
     }
   }
 
-  _toggleBuildMode(mode) {
+  _toggleGuides() {
     this.audio.play('click');
-    this.buildMode = this.buildMode === mode ? null : mode;
-    this.hud.setBuildMode(this.buildMode);
+    this.guidesVisible = !this.guidesVisible;
+    this.hud.setGuidesVisible(this.guidesVisible);
     this._refreshUI();
     this._syncInteractiveTargets();
+  }
+
+  _hideHoverTip() {
+    if (!this.hoverTipEl) return;
+    this.hoverTipEl.classList.add('hidden');
+    this.hoverTipEl.classList.remove('touch-pinned');
+    this.hoverTipEl.innerHTML = '';
+  }
+
+  _describeTarget(hit) {
+    const phase = this.gameState?.phase || '';
+    const isFree = phase.startsWith('SETUP_') || phase === 'ROAD_BUILDING';
+    if (hit.targetMode === 'road') {
+      return {
+        label: '🛣️ Construir Camino',
+        cost: isFree ? 'Gratis' : '1🌲 1🧱',
+      };
+    }
+    if (hit.targetMode === 'settlement') {
+      return {
+        label: '🏠 Construir Poblado',
+        cost: isFree ? 'Gratis' : '1🌲 1🧱 1🐑 1🌾',
+      };
+    }
+    if (hit.targetMode === 'city') {
+      return {
+        label: '🏰 Mejorar a Ciudad',
+        cost: '2🌾 3⛏',
+      };
+    }
+    if (hit.targetMode === 'robber') {
+      return {
+        label: '🥷 Mover Ladrón aquí',
+        cost: '',
+      };
+    }
+    return null;
+  }
+
+  _renderHoverTip(hit, clientX, clientY, isTouch) {
+    if (!this.hoverTipEl) return;
+    if (!hit) {
+      if (!isTouch && this.hoverTipEl.classList.contains('touch-pinned')) return;
+      this._hideHoverTip();
+      return;
+    }
+    const info = this._describeTarget(hit);
+    if (!info) {
+      this._hideHoverTip();
+      return;
+    }
+    const costHtml = info.cost ? ` · <span style="color:#ffd87a;">${info.cost}</span>` : '';
+    if (isTouch) {
+      this.hoverTipEl.classList.remove('hidden');
+      this.hoverTipEl.classList.add('touch-pinned');
+      this.hoverTipEl.style.left = '';
+      this.hoverTipEl.style.top = '';
+      this.hoverTipEl.innerHTML = `
+        <span>${info.label}${costHtml}</span>
+        <button id="btn-confirm-touch-build" class="btn btn-primary btn-icon" style="padding:4px 10px;">✓ Confirmar</button>
+      `;
+      const btn = this.hoverTipEl.querySelector('#btn-confirm-touch-build');
+      if (btn) {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.sceneCtrl.handlePointerSelectOrConfirm(hit, 'mouse');
+        });
+      }
+      return;
+    }
+    this.hoverTipEl.classList.remove('hidden', 'touch-pinned');
+    this.hoverTipEl.innerHTML = `${info.label}${costHtml}`;
+    const pad = 16;
+    const w = this.hoverTipEl.offsetWidth || 210;
+    const h = this.hoverTipEl.offsetHeight || 34;
+    const left = Math.min(window.innerWidth - w - 10, Math.max(10, clientX + pad));
+    const top = Math.min(window.innerHeight - h - 10, Math.max(10, clientY - h - 8));
+    this.hoverTipEl.style.left = `${left}px`;
+    this.hoverTipEl.style.top = `${top}px`;
   }
 
   _toggleQuality() {
@@ -545,6 +629,7 @@ class CatanApp {
     const g = this.gameState;
     if (!g || !hit) return;
     this.audio.play('click');
+    this._hideHoverTip();
 
     if (g.phase === 'SETUP_SETTLEMENT_1' || g.phase === 'SETUP_SETTLEMENT_2') {
       this._send({ type: 'place_setup_settlement', vertex_id: hit.id });
@@ -562,8 +647,6 @@ class CatanApp {
       } else if (hit.targetMode === 'city') {
         this._send({ type: 'build_city', vertex_id: hit.id });
       }
-      this.buildMode = null;
-      this.hud.setBuildMode(null);
       this.sceneCtrl.clearInteractiveTargets();
     }
   }

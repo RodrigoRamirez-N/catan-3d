@@ -59,6 +59,32 @@ html, body {
   overflow: hidden;
 }
 
+.board-hover-tip {
+  position: fixed;
+  z-index: 25;
+  pointer-events: none;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: rgba(18, 14, 22, 0.94);
+  border: 1px solid var(--border-gold-strong);
+  color: #fff6df;
+  font-size: 0.82rem;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 12px rgba(235, 194, 109, 0.25);
+}
+
+.board-hover-tip.touch-pinned {
+  pointer-events: auto;
+  left: 50%;
+  bottom: 118px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+}
+
 .floating-res-label {
   position: absolute;
   transform: translate(-50%, -50%);

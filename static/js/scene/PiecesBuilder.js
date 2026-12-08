@@ -27,11 +27,11 @@ export class PiecesBuilder {
     this.robberAura = null;
     this.robberHexId = null;
 
-    // Interactive targets
-    this.activeTargetMode = null; // 'settlement' | 'city' | 'road' | 'robber' | null
+    // Interactive targets (supports simultaneous road + settlement + city + robber!)
     this.targetColliders = [];
-    this.targetVisuals = new Map(); // id -> { group, ring, beacon }
-    this.hoveredId = null;
+    this.targetVisuals = new Map(); // "${mode}:${id}" -> { mode, id, group, ring, orb, angle, basePos }
+    this.hoveredKey = null;
+    this.selectedKey = null;
     this.hoverColor = '#ffd56b';
     this.ghostMesh = null;
 
@@ -373,120 +373,209 @@ export class PiecesBuilder {
   }
 
   // ------------------------------------------------------------------
-  // Interactive Pulsing Placement Targets + Translucent 3D Ghost Preview
+  // Interactive Pulsing Placement Targets (Simultaneous Multi-Type) + 3D Ghost
   // ------------------------------------------------------------------
   showTargets(mode, ids, colorHex = '#ffd56b') {
-    this.clearTargets();
-    if (!this.boardData || !ids || ids.length === 0) return;
+    const groups = {};
+    if (mode && ids && ids.length) groups[mode] = ids;
+    this.showMultiTargets(groups, colorHex);
+  }
 
-    this.activeTargetMode = mode;
+  showMultiTargets(groups, colorHex = '#ffd56b') {
+    this.clearTargets();
+    if (!this.boardData || !groups) return;
     this.hoverColor = colorHex;
 
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: '#ffdf78',
+    const invMat = new THREE.MeshBasicMaterial({ visible: false });
+    const settleRingMat = new THREE.MeshBasicMaterial({
+      color: '#5cf29c',
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.9,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const beaconMat = new THREE.MeshStandardMaterial({
-      color: '#ffeb99',
-      emissive: '#ffb732',
+    const settleOrbMat = new THREE.MeshStandardMaterial({
+      color: '#9bffc4',
+      emissive: '#34d97b',
       emissiveIntensity: 1.9,
-      roughness: 0.3,
+      roughness: 0.25,
     });
-    const invMat = new THREE.MeshBasicMaterial({ visible: false });
+    const cityRingMat = new THREE.MeshBasicMaterial({
+      color: '#66ccff',
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const cityOrbMat = new THREE.MeshStandardMaterial({
+      color: '#bfe8ff',
+      emissive: '#3ea8ff',
+      emissiveIntensity: 2.1,
+      roughness: 0.2,
+    });
+    const roadBarMat = new THREE.MeshStandardMaterial({
+      color: '#ffe89c',
+      emissive: '#ffb838',
+      emissiveIntensity: 1.55,
+      roughness: 0.3,
+      transparent: true,
+      opacity: 0.86,
+    });
+    const robberRingMat = new THREE.MeshBasicMaterial({
+      color: '#c952ff',
+      transparent: true,
+      opacity: 0.84,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
 
-    for (const id of ids) {
-      const wrap = new THREE.Group();
-      let collider;
+    const addGroup = (mode, ids) => {
+      if (!ids || ids.length === 0) return;
+      for (const id of ids) {
+        const key = `${mode}:${id}`;
+        const wrap = new THREE.Group();
+        let collider = null;
 
-      if (mode === 'settlement' || mode === 'city') {
-        const v = this.boardData.vertices[id];
-        wrap.position.set(v.x * WORLD_SCALE, SURFACE_Y + 0.08, v.z * WORLD_SCALE);
+        if (mode === 'settlement') {
+          const v = this.boardData.vertices[id];
+          wrap.position.set(v.x * WORLD_SCALE, SURFACE_Y + 0.08, v.z * WORLD_SCALE);
 
-        const ring = new THREE.Mesh(new THREE.RingGeometry(0.24, 0.42, 20), ringMat.clone());
-        ring.rotation.x = -Math.PI / 2;
-        wrap.add(ring);
+          const ring = new THREE.Mesh(new THREE.RingGeometry(0.24, 0.43, 22), settleRingMat.clone());
+          ring.rotation.x = -Math.PI / 2;
+          wrap.add(ring);
 
-        const orb = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), beaconMat);
-        orb.position.y = 0.42;
-        wrap.add(orb);
+          const orb = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), settleOrbMat);
+          orb.position.y = 0.44;
+          wrap.add(orb);
 
-        collider = new THREE.Mesh(new THREE.SphereGeometry(0.55, 8, 8), invMat);
-        collider.position.y = 0.25;
-        collider.userData = { targetMode: mode, id };
-        wrap.add(collider);
+          collider = new THREE.Mesh(new THREE.SphereGeometry(0.56, 8, 8), invMat);
+          collider.position.y = 0.28;
+          collider.userData = { targetMode: 'settlement', id };
+          wrap.add(collider);
 
-        this.targetVisuals.set(id, { group: wrap, ring, orb, basePos: wrap.position.clone() });
-      } else if (mode === 'road') {
-        const e = this.boardData.edges[id];
-        wrap.position.set(e.x * WORLD_SCALE, SURFACE_Y + 0.08, e.z * WORLD_SCALE);
-        wrap.rotation.y = -e.angle;
+          this.targetVisuals.set(key, {
+            mode,
+            id,
+            group: wrap,
+            ring,
+            orb,
+            orbBaseY: 0.44,
+            basePos: wrap.position.clone(),
+          });
+        } else if (mode === 'city') {
+          const v = this.boardData.vertices[id];
+          wrap.position.set(v.x * WORLD_SCALE, SURFACE_Y + 0.1, v.z * WORLD_SCALE);
 
-        const bar = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.09, 0.28), beaconMat);
-        bar.position.y = 0.06;
-        wrap.add(bar);
+          // Elevated sapphire-gold halo encircling existing cottage
+          const ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.62, 24), cityRingMat.clone());
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.y = 0.04;
+          wrap.add(ring);
 
-        collider = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.55, 0.62), invMat);
-        collider.position.y = 0.18;
-        collider.userData = { targetMode: mode, id };
-        wrap.add(collider);
+          const orb = new THREE.Mesh(new THREE.OctahedronGeometry(0.19, 0), cityOrbMat);
+          orb.scale.set(0.95, 1.35, 0.95);
+          orb.position.y = 0.96;
+          wrap.add(orb);
 
-        this.targetVisuals.set(id, { group: wrap, ring: bar, orb: null, angle: -e.angle, basePos: wrap.position.clone() });
-      } else if (mode === 'robber') {
-        const hx = this.boardData.hexes[id];
-        wrap.position.set(hx.x * WORLD_SCALE, SURFACE_Y + 0.14, hx.z * WORLD_SCALE);
+          collider = new THREE.Mesh(new THREE.SphereGeometry(0.62, 8, 8), invMat);
+          collider.position.y = 0.48;
+          collider.userData = { targetMode: 'city', id };
+          wrap.add(collider);
 
-        const ring = new THREE.Mesh(
-          new THREE.RingGeometry(WORLD_SCALE * 0.68, WORLD_SCALE * 0.84, 6),
-          new THREE.MeshBasicMaterial({
-            color: '#c952ff',
-            transparent: true,
-            opacity: 0.82,
-            blending: THREE.AdditiveBlending,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-          })
-        );
-        ring.rotation.x = -Math.PI / 2;
-        ring.rotation.y = Math.PI / 6;
-        wrap.add(ring);
+          this.targetVisuals.set(key, {
+            mode,
+            id,
+            group: wrap,
+            ring,
+            orb,
+            orbBaseY: 0.96,
+            basePos: wrap.position.clone(),
+          });
+        } else if (mode === 'road') {
+          const e = this.boardData.edges[id];
+          wrap.position.set(e.x * WORLD_SCALE, SURFACE_Y + 0.07, e.z * WORLD_SCALE);
+          wrap.rotation.y = -e.angle;
 
-        collider = new THREE.Mesh(new THREE.CylinderGeometry(WORLD_SCALE * 0.82, WORLD_SCALE * 0.82, 0.8, 6), invMat);
-        collider.position.y = 0.3;
-        collider.userData = { targetMode: mode, id };
-        wrap.add(collider);
+          // Shorter bar (1.08) keeps clear separation from adjacent vertex markers
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.08, 0.24), roadBarMat);
+          bar.position.y = 0.05;
+          wrap.add(bar);
 
-        this.targetVisuals.set(id, { group: wrap, ring, orb: null, basePos: wrap.position.clone() });
+          collider = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.48, 0.56), invMat);
+          collider.position.y = 0.16;
+          collider.userData = { targetMode: 'road', id };
+          wrap.add(collider);
+
+          this.targetVisuals.set(key, {
+            mode,
+            id,
+            group: wrap,
+            ring: bar,
+            orb: null,
+            angle: -e.angle,
+            basePos: wrap.position.clone(),
+          });
+        } else if (mode === 'robber') {
+          const hx = this.boardData.hexes[id];
+          wrap.position.set(hx.x * WORLD_SCALE, SURFACE_Y + 0.14, hx.z * WORLD_SCALE);
+
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(WORLD_SCALE * 0.68, WORLD_SCALE * 0.84, 6),
+            robberRingMat.clone()
+          );
+          ring.rotation.x = -Math.PI / 2;
+          ring.rotation.y = Math.PI / 6;
+          wrap.add(ring);
+
+          collider = new THREE.Mesh(
+            new THREE.CylinderGeometry(WORLD_SCALE * 0.82, WORLD_SCALE * 0.82, 0.8, 6),
+            invMat
+          );
+          collider.position.y = 0.3;
+          collider.userData = { targetMode: 'robber', id };
+          wrap.add(collider);
+
+          this.targetVisuals.set(key, {
+            mode,
+            id,
+            group: wrap,
+            ring,
+            orb: null,
+            basePos: wrap.position.clone(),
+          });
+        }
+
+        if (collider) {
+          this.targetColliders.push(collider);
+          this.targetsGroup.add(wrap);
+        }
       }
+    };
 
-      if (collider) {
-        this.targetColliders.push(collider);
-        this.targetsGroup.add(wrap);
-      }
-    }
+    addGroup('settlement', groups.settlement);
+    addGroup('city', groups.city);
+    addGroup('road', groups.road);
+    addGroup('robber', groups.robber);
   }
 
-  setHoveredTarget(id) {
-    if (this.hoveredId === id) return;
-    this.hoveredId = id;
+  _renderGhostForKey(key) {
     while (this.ghostGroup.children.length > 0) {
       this.ghostGroup.remove(this.ghostGroup.children[0]);
     }
     this.ghostMesh = null;
+    if (!key || !this.targetVisuals.has(key)) return;
+    const vis = this.targetVisuals.get(key);
 
-    if (id === null || !this.activeTargetMode || !this.targetVisuals.has(id)) return;
-    const vis = this.targetVisuals.get(id);
-
-    if (this.activeTargetMode === 'settlement' || this.activeTargetMode === 'city') {
-      const ghost = this.createPieceMesh(this.activeTargetMode, this.hoverColor, true);
+    if (vis.mode === 'settlement' || vis.mode === 'city') {
+      const ghost = this.createPieceMesh(vis.mode, this.hoverColor, true);
       ghost.position.copy(vis.basePos);
       ghost.position.y = SURFACE_Y;
       this.ghostGroup.add(ghost);
       this.ghostMesh = ghost;
-    } else if (this.activeTargetMode === 'road') {
+    } else if (vis.mode === 'road') {
       const ghost = this.createPieceMesh('road', this.hoverColor, true);
       ghost.position.copy(vis.basePos);
       ghost.position.y = SURFACE_Y;
@@ -496,9 +585,22 @@ export class PiecesBuilder {
     }
   }
 
+  setHoveredTarget(hit) {
+    const key = hit ? `${hit.targetMode}:${hit.id}` : null;
+    if (this.hoveredKey === key) return;
+    this.hoveredKey = key;
+    this._renderGhostForKey(this.hoveredKey || this.selectedKey);
+  }
+
+  setSelectedTarget(hit) {
+    const key = hit ? `${hit.targetMode}:${hit.id}` : null;
+    this.selectedKey = key;
+    this._renderGhostForKey(this.selectedKey || this.hoveredKey);
+  }
+
   clearTargets() {
-    this.activeTargetMode = null;
-    this.hoveredId = null;
+    this.hoveredKey = null;
+    this.selectedKey = null;
     this.targetColliders = [];
     this.targetVisuals.clear();
     while (this.targetsGroup.children.length > 0) {
@@ -525,16 +627,16 @@ export class PiecesBuilder {
       this.robberAura.scale.set(sc, sc, 1);
     }
 
-    for (const [id, vis] of this.targetVisuals.entries()) {
-      const isHov = id === this.hoveredId;
-      const pulse = 1.0 + Math.sin(elapsed * 4.2 + id * 0.5) * 0.14;
+    for (const [key, vis] of this.targetVisuals.entries()) {
+      const isFocused = key === this.hoveredKey || key === this.selectedKey;
+      const pulse = 1.0 + Math.sin(elapsed * 4.2 + vis.id * 0.5) * 0.14;
       if (vis.ring) {
-        const s = isHov ? 1.24 : pulse;
+        const s = isFocused ? 1.26 : pulse;
         vis.ring.scale.set(s, s, 1);
       }
       if (vis.orb) {
-        vis.orb.rotation.y = elapsed * 2.4;
-        vis.orb.position.y = 0.42 + Math.sin(elapsed * 3.8 + id) * 0.11;
+        vis.orb.rotation.y = elapsed * 2.5;
+        vis.orb.position.y = (vis.orbBaseY || 0.44) + Math.sin(elapsed * 3.8 + vis.id) * 0.11;
       }
     }
   }
