@@ -596,16 +596,29 @@ input[type="text"]:focus, select:focus {
   flex-wrap: wrap;
 }
 
-/* Collapsible Event Log Drawer */
-.hud-log-drawer {
+/* Left HUD Rail: Collapsible Event Log + Dice Statistics Drawers */
+.hud-left-rail {
   position: fixed;
   left: 12px;
   top: 72px;
-  width: 270px;
   max-height: calc(100vh - 220px);
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
   z-index: 18;
+  pointer-events: none;
+}
+
+.hud-left-rail > * {
+  pointer-events: auto;
+}
+
+.hud-log-drawer,
+.hud-stats-drawer {
+  width: 278px;
+  display: flex;
+  flex-direction: column;
   transition: width 0.22s ease;
 }
 
@@ -616,7 +629,7 @@ input[type="text"]:focus, select:focus {
   .scoreboard {
     flex-wrap: wrap;
   }
-  .hud-log-drawer {
+  .hud-left-rail {
     top: 128px;
   }
   .paused-banner, .award-banner {
@@ -624,11 +637,13 @@ input[type="text"]:focus, select:focus {
   }
 }
 
-.hud-log-drawer.collapsed {
+.hud-log-drawer.collapsed,
+.hud-stats-drawer.collapsed {
   width: auto;
 }
 
-.log-toggle-btn {
+.log-toggle-btn,
+.stats-toggle-btn {
   width: fit-content;
 }
 
@@ -636,7 +651,7 @@ input[type="text"]:focus, select:focus {
   margin-top: 6px;
   padding: 10px 12px;
   overflow-y: auto;
-  max-height: 310px;
+  max-height: 240px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -644,8 +659,101 @@ input[type="text"]:focus, select:focus {
   color: var(--text-muted);
 }
 
-.hud-log-drawer.collapsed .log-body {
+.hud-log-drawer.collapsed .log-body,
+.hud-stats-drawer.collapsed .stats-body {
   display: none;
+}
+
+.stats-body {
+  margin-top: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.dice-stat-row {
+  display: grid;
+  grid-template-columns: 22px 1fr 62px;
+  align-items: center;
+  gap: 7px;
+  padding: 1px 4px;
+  border-radius: 5px;
+}
+
+.dice-stat-row.is-last {
+  background: rgba(255, 214, 108, 0.14);
+}
+
+.dice-stat-num {
+  text-align: right;
+  font-weight: 800;
+  color: #f6ead4;
+  font-variant-numeric: tabular-nums;
+}
+
+.dice-stat-num.hot {
+  color: #ff7c6e;
+}
+
+.dice-stat-num.robber {
+  color: #cca0ff;
+}
+
+.dice-stat-bar-track {
+  position: relative;
+  height: 10px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.dice-stat-bar-fill {
+  height: 100%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #c98d34, #ffd87a);
+  transition: width 0.25s ease;
+}
+
+.dice-stat-bar-fill.hot {
+  background: linear-gradient(90deg, #b83428, #ff7b6b);
+}
+
+.dice-stat-bar-fill.robber {
+  background: linear-gradient(90deg, #7439b8, #c48eff);
+}
+
+.dice-stat-expected {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.65);
+  pointer-events: none;
+}
+
+.dice-stat-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #f0e4cd;
+  font-weight: 600;
+}
+
+.dice-stat-val small {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.dice-stat-footer {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  color: var(--text-muted);
 }
 
 .log-item {
@@ -729,6 +837,48 @@ input[type="text"]:focus, select:focus {
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.piece-reserve {
+  display: flex;
+  gap: 6px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(218, 174, 92, 0.26);
+}
+
+.piece-pill {
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(34, 27, 40, 0.88);
+  border: 1px solid rgba(218, 174, 92, 0.34);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 58px;
+}
+
+.piece-pill-top {
+  font-size: 0.82rem;
+  color: #fff3da;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.piece-pill-sub {
+  font-size: 0.64rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.piece-pill.depleted {
+  border-color: rgba(232, 92, 92, 0.65);
+  background: rgba(96, 26, 30, 0.42);
+}
+
+.piece-pill.depleted .piece-pill-top,
+.piece-pill.depleted .piece-pill-sub {
+  color: #ffb8b8;
 }
 
 .dev-tray {

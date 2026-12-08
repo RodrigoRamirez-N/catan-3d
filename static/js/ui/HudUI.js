@@ -80,9 +80,13 @@ export class HudUI {
     this.awardEl = document.getElementById('award-banner');
     this.tradesEl = document.getElementById('floating-trades');
     this.logEl = document.getElementById('hud-log-drawer');
+    this.statsEl = document.getElementById('hud-stats-drawer');
 
     this.logCollapsed = true;
+    this.statsCollapsed = true;
     this.logEntries = [];
+    this._lastDiceStats = null;
+    this._lastRollTotal = null;
     this.guidesVisible = true;
     this.quality = 'epic';
     this.muted = false;
@@ -108,7 +112,11 @@ export class HudUI {
 
   resetLog() {
     this.logEntries = [];
+    this._lastDiceStats = null;
+    this._lastRollTotal = null;
+    this.statsCollapsed = true;
     this._renderLog();
+    this._renderDiceStats();
   }
 
   appendEvents(events, gameView) {
@@ -165,10 +173,13 @@ export class HudUI {
 
   render(room, game, selfId) {
     this.show();
+    this._lastDiceStats = game.dice_stats || null;
+    this._lastRollTotal = game.last_dice ? game.last_dice[0] + game.last_dice[1] : null;
     this._renderTop(room, game, selfId);
     this._renderPaused(room, selfId);
     this._renderFloatingTrades(game, selfId);
     this._renderLog();
+    this._renderDiceStats();
     this._renderBottom(room, game, selfId);
   }
 
@@ -187,8 +198,12 @@ export class HudUI {
         const vpDisp = p.id === selfId && typeof p.total_vp === 'number' && p.total_vp > p.visible_vp
           ? `${p.visible_vp}(${p.total_vp})`
           : `${p.visible_vp}`;
+        const rBuilt = 15 - (p.roads_left ?? 15);
+        const sBuilt = 5 - (p.settlements_left ?? 5);
+        const cBuilt = 4 - (p.cities_left ?? 4);
+        const pieceTip = `Piezas: Caminos ${rBuilt}/15 · Poblados ${sBuilt}/5 · Ciudades ${cBuilt}/4`;
         return `
-          <div class="panel player-pill ${active ? 'active' : ''} ${offline ? 'offline' : ''}" data-testid="player-pill-${esc(p.id)}">
+          <div class="panel player-pill ${active ? 'active' : ''} ${offline ? 'offline' : ''}" data-testid="player-pill-${esc(p.id)}" title="${esc(pieceTip)}">
             <span class="color-swatch" style="background:${esc(p.color_hex)};"></span>
             <div>
               <div style="font-weight:700;display:flex;align-items:center;gap:4px;">
@@ -396,6 +411,66 @@ export class HudUI {
     });
   }
 
+  _renderDiceStats() {
+    if (!this.statsEl) return;
+    this.statsEl.classList.toggle('collapsed', this.statsCollapsed);
+    const stats = this._lastDiceStats || { counts: {}, total_rolls: 0 };
+    const counts = stats.counts || {};
+    const total = Number(stats.total_rolls || 0);
+    const expectedProbs = {
+      2: 1 / 36, 3: 2 / 36, 4: 3 / 36, 5: 4 / 36, 6: 5 / 36,
+      7: 6 / 36,
+      8: 5 / 36, 9: 4 / 36, 10: 3 / 36, 11: 2 / 36, 12: 1 / 36,
+    };
+
+    let maxObservedPct = 0;
+    for (let n = 2; n <= 12; n++) {
+      const c = Number(counts[String(n)] ?? counts[n] ?? 0);
+      if (total > 0) maxObservedPct = Math.max(maxObservedPct, c / total);
+    }
+    const axisMax = Math.max(0.22, maxObservedPct * 1.08);
+
+    const rowsHtml = [];
+    for (let n = 2; n <= 12; n++) {
+      const c = Number(counts[String(n)] ?? counts[n] ?? 0);
+      const pct = total > 0 ? c / total : 0;
+      const pctStr = total > 0 ? `${Math.round(pct * 100)}%` : '0%';
+      const fillW = Math.min(100, (pct / axisMax) * 100);
+      const expLeft = Math.min(98, (expectedProbs[n] / axisMax) * 100);
+      const isHot = n === 6 || n === 8;
+      const isRobber = n === 7;
+      const isLast = this._lastRollTotal === n && total > 0;
+      const toneCls = isHot ? 'hot' : isRobber ? 'robber' : '';
+      rowsHtml.push(`
+        <div class="dice-stat-row ${isLast ? 'is-last' : ''}" data-dice-row="${n}">
+          <span class="dice-stat-num ${toneCls}">${n}</span>
+          <div class="dice-stat-bar-track" title="Teórico 2d6: ${(expectedProbs[n] * 100).toFixed(1)}%">
+            <div class="dice-stat-bar-fill ${toneCls}" style="width:${fillW.toFixed(1)}%;"></div>
+            <div class="dice-stat-expected" style="left:${expLeft.toFixed(1)}%;"></div>
+          </div>
+          <span class="dice-stat-val">${c} <small>(${pctStr})</small></span>
+        </div>
+      `);
+    }
+
+    this.statsEl.innerHTML = `
+      <button class="btn btn-icon stats-toggle-btn" id="btn-toggle-stats" data-testid="btn-toggle-stats">
+        📊 Dados (${total}) ${this.statsCollapsed ? '▸' : '▾'}
+      </button>
+      <div class="panel stats-body" data-testid="dice-stats-body">
+        ${rowsHtml.join('')}
+        <div class="dice-stat-footer">
+          <span>Total: <strong data-testid="dice-stats-total">${total}</strong> tiradas</span>
+          <span>▏ = prob. teórica</span>
+        </div>
+      </div>
+    `;
+    this.statsEl.querySelector('#btn-toggle-stats').addEventListener('click', () => {
+      this.statsCollapsed = !this.statsCollapsed;
+      this._renderDiceStats();
+    });
+  }
+
   _renderBottom(room, game, selfId) {
     const priv = game.private_self;
     if (!priv) {
@@ -473,9 +548,31 @@ export class HudUI {
       </div>
     `;
 
+    const me = game.players.find((p) => p.id === selfId);
+    const roadsLeft = me?.roads_left ?? 15;
+    const settLeft = me?.settlements_left ?? 5;
+    const citiesLeft = me?.cities_left ?? 4;
+    const pieceReserveHtml = `
+      <div class="piece-reserve" data-testid="piece-reserve" title="Piezas construidas / máximo permitido (disponibles)">
+        <div class="piece-pill ${roadsLeft === 0 ? 'depleted' : ''}" data-testid="reserve-roads" title="Caminos: ${15 - roadsLeft} construidos, ${roadsLeft} disponibles de 15">
+          <span class="piece-pill-top">🛣️ <strong>${15 - roadsLeft}/15</strong></span>
+          <span class="piece-pill-sub">${roadsLeft} disp.</span>
+        </div>
+        <div class="piece-pill ${settLeft === 0 ? 'depleted' : ''}" data-testid="reserve-settlements" title="Poblados: ${5 - settLeft} construidos, ${settLeft} disponibles de 5">
+          <span class="piece-pill-top">🏠 <strong>${5 - settLeft}/5</strong></span>
+          <span class="piece-pill-sub">${settLeft} disp.</span>
+        </div>
+        <div class="piece-pill ${citiesLeft === 0 ? 'depleted' : ''}" data-testid="reserve-cities" title="Ciudades: ${4 - citiesLeft} construidas, ${citiesLeft} disponibles de 4">
+          <span class="piece-pill-top">🏰 <strong>${4 - citiesLeft}/4</strong></span>
+          <span class="piece-pill-sub">${citiesLeft} disp.</span>
+        </div>
+      </div>
+    `;
+
     this.bottomEl.innerHTML = `
       <div class="panel hand-dock" data-testid="hand-dock">
         <div class="res-cards">${resHtml}</div>
+        ${pieceReserveHtml}
         ${devHtml}
       </div>
       ${actionsHtml}
