@@ -252,10 +252,10 @@ class RoomManager:
     async def shutdown(self) -> None:
         """Cancel background tasks and detach sockets cleanly without abandoning matches."""
         tasks_to_cancel: list[asyncio.Task[Any]] = []
-        if self._reaper_task is not None and not self._reaper_task.done():
-            self._reaper_task.cancel()
-            tasks_to_cancel.append(self._reaper_task)
+        reaper_task = self._reaper_task
         self._reaper_task = None
+        if self._cancel_task(reaper_task) and reaper_task is not None:
+            tasks_to_cancel.append(reaper_task)
 
         for room in list(self.rooms.values()):
             tasks_to_cancel.extend(self._cancel_room_tasks(room))
@@ -549,12 +549,12 @@ class RoomManager:
                 ws_leaving, still_alive = self._detach_human_seat(room, seat.player_id)
                 if ws_leaving is not None:
                     self._schedule_coro(
-                        lambda ws=ws_leaving: ws.close(code=1000, reason="Cambió de sala"),
+                        lambda ws=ws_leaving: self._close_socket_quietly(ws, code=1000, reason="Cambió de sala"),
                         room=room,
                     )
                 if still_alive:
                     self._schedule_coro(
-                        lambda r=room: self._broadcast_state(r, events=[]),
+                        lambda r=room: self._broadcast_state_locked(r),
                         room=room,
                     )
                 if was_public_waiting:
@@ -571,7 +571,12 @@ class RoomManager:
         bot_difficulty: str = "tactical",
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Create a waiting room (or immediate solo match) for an authenticated user."""
+        """Create a waiting room (or immediate solo match) for an authenticated user.
+
+        Intended to run on the application event loop (e.g. from ``async def`` routes);
+        task cancellations and follow-up broadcasts also dispatch thread-safely when
+        invoked off-loop.
+        """
         plugin = self.registry.get(game_id)
         meta = plugin.metadata()
 
@@ -638,7 +643,12 @@ class RoomManager:
         }
 
     def join_room(self, user: dict[str, Any], code: str) -> dict[str, Any]:
-        """Seat an authenticated user in room code, or return their existing seat idempotently."""
+        """Seat an authenticated user in room code, or return their existing seat idempotently.
+
+        Intended to run on the application event loop (e.g. from ``async def`` routes);
+        task cancellations and follow-up broadcasts also dispatch thread-safely when
+        invoked off-loop.
+        """
         norm_code = code.strip().upper()
         room = self.rooms.get(norm_code)
         if room is None:
@@ -677,7 +687,7 @@ class RoomManager:
         open_seat.disconnected_at = None
         open_seat.temp_bot_takeover = False
 
-        self._schedule_coro(lambda r=room: self._broadcast_state(r, events=[]), room=room)
+        self._schedule_coro(lambda r=room: self._broadcast_state_locked(r), room=room)
         if room.visibility == "public" and room.mode == "multiplayer":
             self._schedule_coro(lambda gid=room.game_id: self._broadcast_lobby(gid))
 
@@ -738,8 +748,7 @@ class RoomManager:
             room.all_disconnected_since = None
 
             disc_task = room.disconnect_tasks.pop(seat.player_id, None)
-            if disc_task is not None and not disc_task.done():
-                disc_task.cancel()
+            self._cancel_task(disc_task)
 
             if seat.temp_bot_takeover:
                 seat.temp_bot_takeover = False
@@ -762,21 +771,30 @@ class RoomManager:
             if room.game is not None:
                 plugin.sync_player_flags(room.game, room.seats[: room.max_players])
 
-            await self._send_snapshot(room, seat.player_id, ws, events=[])
+            try:
+                await self._send_snapshot(room, seat.player_id, ws, events=[])
+            except Exception:
+                if room.sockets.get(seat.player_id) is ws:
+                    room.sockets.pop(seat.player_id, None)
+                self._mark_disconnected(room, seat.player_id)
+                await self._broadcast_state(room, events=[])
+                if old_ws is not None and old_ws is not ws:
+                    await self._close_socket_quietly(old_ws, code=4000, reason="Reconectado en otra pestaña")
+                if host_promoted and room.game is None and room.visibility == "public":
+                    await self._broadcast_lobby(room.game_id)
+                raise
+
             await self._broadcast_state(room, events=[], exclude={seat.player_id})
+
+            if room.game is not None and not plugin.is_game_over(room.game) and not room.paused:
+                self._sync_plugin_timer(room)
+                self._ensure_bot_loop(room)
 
         if host_promoted and room.game is None and room.visibility == "public":
             await self._broadcast_lobby(room.game_id)
 
         if old_ws is not None and old_ws is not ws:
-            try:
-                await old_ws.close(code=4000, reason="Reconectado en otra pestaña")
-            except Exception:
-                pass
-
-        if room.game is not None and not plugin.is_game_over(room.game) and not room.paused:
-            self._sync_plugin_timer(room)
-            self._ensure_bot_loop(room)
+            await self._close_socket_quietly(old_ws, code=4000, reason="Reconectado en otra pestaña")
 
         return room, seat
 
@@ -1068,9 +1086,9 @@ class RoomManager:
         room.all_disconnected_since = None if room.has_connected_human() else now
 
     def _reset_to_waiting_room(self, room: Room) -> None:
-        if room.bot_task is not None and not room.bot_task.done():
-            room.bot_task.cancel()
+        bot_task = room.bot_task
         room.bot_task = None
+        self._cancel_task(bot_task)
         self._clear_plugin_timer(room)
         room.game = None
         room.match_id = None
@@ -1118,9 +1136,9 @@ class RoomManager:
         if room.last_elo_summary is not None:
             return False
 
-        if room.bot_task is not None and not room.bot_task.done():
-            room.bot_task.cancel()
+        bot_task = room.bot_task
         room.bot_task = None
+        self._cancel_task(bot_task)
         self._clear_plugin_timer(room)
 
         rankings = plugin.get_rankings(room.game)
@@ -1247,8 +1265,7 @@ class RoomManager:
 
         idx = seat.seat_index
         disc_task = room.disconnect_tasks.pop(player_id, None)
-        if disc_task is not None and not disc_task.done():
-            disc_task.cancel()
+        self._cancel_task(disc_task)
         ws_leaving = room.sockets.pop(player_id, None)
         room.abort_votes.discard(player_id)
         room.seats[idx] = Seat(seat_index=idx)
@@ -1281,16 +1298,19 @@ class RoomManager:
 
         meta = plugin.metadata()
 
+        new_visibility = room.visibility
         if "visibility" in data:
             vis = str(data["visibility"])
             if vis not in ("public", "private"):
                 raise ActionError("INVALID_VISIBILITY", "Visibilidad de sala inválida.")
-            room.visibility = "private" if room.mode == "solo" else vis
+            new_visibility = "private" if room.mode == "solo" else vis
 
+        new_requested_ranked = room.requested_ranked
         if "ranked" in data or "requested_ranked" in data:
             val = data["ranked"] if "ranked" in data else data["requested_ranked"]
-            room.requested_ranked = False if room.mode == "solo" else bool(val)
+            new_requested_ranked = False if room.mode == "solo" else bool(val)
 
+        new_max_players = room.max_players
         if "max_players" in data:
             raw_mp = data["max_players"]
             if isinstance(raw_mp, bool) or not isinstance(raw_mp, int):
@@ -1303,12 +1323,11 @@ class RoomManager:
             for seat in room.seats[raw_mp:]:
                 if seat.is_occupied() and not seat.is_bot:
                     raise ActionError("SEAT_OCCUPIED", "Hay un jugador humano en uno de los asientos superiores.")
-            for idx in range(raw_mp, len(room.seats)):
-                room.seats[idx] = Seat(seat_index=idx)
-            room.max_players = raw_mp
+            new_max_players = raw_mp
 
+        new_difficulty = room.default_bot_difficulty
         if "default_bot_difficulty" in data:
-            room.default_bot_difficulty = self._validate_difficulty(meta, str(data["default_bot_difficulty"]))
+            new_difficulty = self._validate_difficulty(meta, str(data["default_bot_difficulty"]))
 
         merged_config = dict(room.config)
         if isinstance(data.get("config"), dict):
@@ -1317,7 +1336,16 @@ class RoomManager:
         for key in schema_keys:
             if key in data:
                 merged_config[key] = data[key]
-        room.config = plugin.validate_config(merged_config, room.max_players)
+        new_config = plugin.validate_config(merged_config, new_max_players)
+
+        room.visibility = new_visibility
+        room.requested_ranked = new_requested_ranked
+        if new_max_players < room.max_players:
+            for idx in range(new_max_players, len(room.seats)):
+                room.seats[idx] = Seat(seat_index=idx)
+        room.max_players = new_max_players
+        room.default_bot_difficulty = new_difficulty
+        room.config = new_config
 
     def _handle_set_seat_bot(
         self,
@@ -1360,16 +1388,19 @@ class RoomManager:
     # ------------------------------------------------------------------
     # Generic Plugin Scheduled Timeout Management
     # ------------------------------------------------------------------
-    def _cancel_plugin_timer_task(self, room: Room) -> None:
-        if room.plugin_timer_task is not None and not room.plugin_timer_task.done():
-            room.plugin_timer_task.cancel()
+    def _cancel_plugin_timer_task(self, room: Room) -> asyncio.Task[Any] | None:
+        task = room.plugin_timer_task
         room.plugin_timer_task = None
+        if self._cancel_task(task):
+            return task
+        return None
 
-    def _clear_plugin_timer(self, room: Room) -> None:
-        self._cancel_plugin_timer_task(room)
+    def _clear_plugin_timer(self, room: Room) -> asyncio.Task[Any] | None:
+        cancelled = self._cancel_plugin_timer_task(room)
         room.plugin_timer_key = None
         room.plugin_timer_deadline = None
         room.plugin_timer_remaining = None
+        return cancelled
 
     def _sync_plugin_timer(self, room: Room) -> None:
         if room.game is None:
@@ -1428,6 +1459,8 @@ class RoomManager:
             current_timeout = plugin.get_scheduled_timeout(room.game)
             if current_timeout is None or current_timeout.timer_key != timer_key:
                 return
+            if room.plugin_timer_task is asyncio.current_task():
+                room.plugin_timer_task = None
             room.plugin_timer_key = None
             room.plugin_timer_deadline = None
             room.plugin_timer_remaining = None
@@ -1532,8 +1565,7 @@ class RoomManager:
             plugin.sync_player_flags(room.game, room.seats[: room.max_players])
 
         old_task = room.disconnect_tasks.pop(player_id, None)
-        if old_task is not None and not old_task.done():
-            old_task.cancel()
+        self._cancel_task(old_task)
         task = self._schedule_coro(
             lambda r=room, pid=player_id: self._handle_disconnect_timeout(r, pid),
             room=room,
@@ -1624,6 +1656,18 @@ class RoomManager:
             if marked and _notify_dead:
                 await self._broadcast_state(room, events=[], _notify_dead=False)
 
+    async def _broadcast_state_locked(self, room: Room) -> None:
+        async with room.lock:
+            if room.code not in self.rooms or self.rooms[room.code] is not room:
+                return
+            await self._broadcast_state(room, events=[])
+
+    async def _close_socket_quietly(self, ws: WebSocket, code: int = 1000, reason: str = "") -> None:
+        try:
+            await ws.close(code=code, reason=reason)
+        except Exception:
+            pass
+
     async def _broadcast_lobby(self, game_id: str) -> None:
         if not self.lobby_sockets:
             return
@@ -1641,19 +1685,38 @@ class RoomManager:
         for key in dead_keys:
             self.lobby_sockets.pop(key, None)
 
+    def _cancel_task(self, task: asyncio.Task[Any] | None) -> bool:
+        if task is None or task.done():
+            return False
+        try:
+            if task is asyncio.current_task():
+                return False
+        except RuntimeError:
+            pass
+        task_loop = task.get_loop()
+        try:
+            running = asyncio.get_running_loop()
+            if running is task_loop:
+                task.cancel()
+                return True
+        except RuntimeError:
+            pass
+        if task_loop.is_running() and not task_loop.is_closed():
+            task_loop.call_soon_threadsafe(task.cancel)
+            return True
+        return False
+
     def _cancel_room_tasks(self, room: Room) -> list[asyncio.Task[Any]]:
         cancelled: list[asyncio.Task[Any]] = []
-        if room.bot_task is not None and not room.bot_task.done():
-            room.bot_task.cancel()
-            cancelled.append(room.bot_task)
+        bot_task = room.bot_task
         room.bot_task = None
-        if room.plugin_timer_task is not None and not room.plugin_timer_task.done():
-            room.plugin_timer_task.cancel()
-            cancelled.append(room.plugin_timer_task)
-        self._clear_plugin_timer(room)
+        if self._cancel_task(bot_task) and bot_task is not None:
+            cancelled.append(bot_task)
+        timer_task = self._clear_plugin_timer(room)
+        if timer_task is not None:
+            cancelled.append(timer_task)
         for task in list(room.disconnect_tasks.values()):
-            if not task.done():
-                task.cancel()
+            if self._cancel_task(task):
                 cancelled.append(task)
         room.disconnect_tasks.clear()
         return cancelled

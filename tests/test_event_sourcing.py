@@ -26,15 +26,19 @@ from server.games.connect4.plugin import Connect4Plugin
 class _FakeWebSocket:
     """Minimal async WebSocket test double capturing sent payloads and close codes."""
 
-    def __init__(self) -> None:
+    def __init__(self, fail_on_send: bool = False) -> None:
         self.accepted: bool = False
         self.closed: tuple[int, str] | None = None
         self.sent: list[dict[str, Any]] = []
+        self.fail_on_send: bool = fail_on_send
 
     async def accept(self) -> None:
         self.accepted = True
 
     async def send_json(self, data: dict[str, Any]) -> None:
+        await asyncio.sleep(0)
+        if self.fail_on_send:
+            raise ConnectionResetError("Simulated broken client socket")
         if self.closed is not None:
             raise RuntimeError("Socket already closed")
         self.sent.append(data)
@@ -85,6 +89,7 @@ class _TimedTestPlugin(GamePlugin):
             "players": [p["id"] for p in players],
             "seed": seed,
             "armed": False,
+            "finish_on_expire": False,
             "expired": False,
             "winner_id": None,
             "moves": [],
@@ -94,6 +99,7 @@ class _TimedTestPlugin(GamePlugin):
         atype = action.get("type")
         if atype == "arm_timer":
             game["armed"] = True
+            game["finish_on_expire"] = bool(action.get("finish_on_expire", False))
             game["moves"].append((player_id, "arm_timer"))
             return [{"type": "timer_armed", "player_id": player_id}]
         if atype == "expire_timer":
@@ -102,6 +108,12 @@ class _TimedTestPlugin(GamePlugin):
             game["armed"] = False
             game["expired"] = True
             game["moves"].append((player_id, "expire_timer"))
+            if game["finish_on_expire"]:
+                game["winner_id"] = player_id
+                return [
+                    {"type": "timer_expired", "player_id": player_id},
+                    {"type": "game_over", "winner_id": player_id},
+                ]
             return [{"type": "timer_expired", "player_id": player_id}]
         if atype == "finish":
             game["winner_id"] = player_id
@@ -136,6 +148,12 @@ class _TimedTestPlugin(GamePlugin):
         ]
 
     def get_pending_bot_action(self, game: dict[str, Any], is_ai_controlled: Any, bot_context: Any) -> tuple[str, dict[str, Any]] | None:
+        if game["winner_id"] is not None:
+            return None
+        for pid in game["players"]:
+            ai_ctrl, _ = is_ai_controlled(pid)
+            if ai_ctrl:
+                return (pid, {"type": "finish"})
         return None
 
     def get_scheduled_timeout(self, game: dict[str, Any]) -> ScheduledTimeout | None:
@@ -359,7 +377,7 @@ def test_single_active_room_lock_abandon_vote_abort_reaper_and_rematch(tmp_path)
         assert len(rm.list_public_rooms("connect4")) == 1
         stats = rm.count_active_stats_by_game()
         assert stats["connect4"] == {"open_public_rooms": 1, "active_players": 2}
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
 
         # Live lobby saw public room appear and update to 2 occupied seats
         assert any(
@@ -605,6 +623,206 @@ def test_waiting_room_config_seat_bots_casual_abandon_failover_and_auth_codes(tm
         await rm.handle_message(room, p2_id, {"type": "abandon_match"})
         assert code not in rm.rooms
         assert db.list_user_matches(u2["id"], game_id="catan")[0]["status"] == "abandoned"
+
+        await rm.shutdown()
+        db.close()
+
+    asyncio.run(scenario())
+
+
+def test_bot_and_timeout_driven_game_over_deliver_final_snapshot_and_elo(tmp_path):
+    async def scenario() -> None:
+        db = PlatformDB(tmp_path / "gameover_tasks.db")
+        u1 = db.create_user("bot_human", "BotHuman", "h", "#e63946")
+        u2 = db.create_user("timer_p1", "TimerP1", "h", "#457b9d")
+        u3 = db.create_user("timer_p2", "TimerP2", "h", "#2a9d8f")
+        timed = _TimedTestPlugin(timeout_delay_sec=0.04)
+        reg = _make_registry(timed)
+
+        rm = RoomManager(reg, db, bot_step_delay_sec=0.02, inactivity_ttl_sec=60.0)
+
+        # 1. Bot-driven GAME_OVER inside _run_bot_loop must NOT self-cancel before broadcasting snapshot
+        solo = rm.create_room(
+            u1,
+            "timed_duel",
+            mode="solo",
+            visibility="private",
+            ranked=False,
+            max_players=2,
+            bot_difficulty="tactical",
+            config={},
+        )
+        solo_code = solo["room_code"]
+        solo_room = rm.rooms[solo_code]
+        ws_solo = _FakeWebSocket()
+        await rm.connect_socket(solo_code, u1, ws_solo)
+
+        deadline = time.time() + 1.0
+        while time.time() < deadline and not any(
+            msg.get("type") == "state_snapshot" and msg.get("room", {}).get("game_over") is True
+            for msg in ws_solo.sent
+        ):
+            await asyncio.sleep(0.02)
+
+        final_solo_snaps = [
+            msg for msg in ws_solo.sent
+            if msg.get("type") == "state_snapshot" and msg.get("room", {}).get("game_over") is True
+        ]
+        assert len(final_solo_snaps) == 1
+        assert final_solo_snaps[0]["elo_summary"] is not None
+        assert final_solo_snaps[0]["elo_summary"]["is_ranked"] is False
+        assert final_solo_snaps[0]["events"] == [{"type": "game_over", "winner_id": solo_room.seats[1].player_id}]
+        assert solo_room.bot_task is None
+
+        # 2. Timeout-driven GAME_OVER inside _run_plugin_timeout must NOT self-cancel before broadcasting snapshot & ELO
+        mp = rm.create_room(
+            u2,
+            "timed_duel",
+            mode="multiplayer",
+            visibility="private",
+            ranked=True,
+            max_players=2,
+            bot_difficulty="tactical",
+            config={},
+        )
+        mp_code = mp["room_code"]
+        rm.join_room(u3, mp_code)
+        mp_room = rm.rooms[mp_code]
+        ws2, ws3 = _FakeWebSocket(), _FakeWebSocket()
+        await rm.connect_socket(mp_code, u2, ws2)
+        await rm.connect_socket(mp_code, u3, ws3)
+        await rm.handle_message(mp_room, mp["player_id"], {"type": "start_game"})
+        await rm.handle_message(mp_room, mp["player_id"], {"type": "arm_timer", "finish_on_expire": True})
+
+        deadline = time.time() + 1.0
+        while time.time() < deadline and not any(
+            msg.get("type") == "state_snapshot" and msg.get("room", {}).get("game_over") is True
+            for msg in ws2.sent
+        ):
+            await asyncio.sleep(0.02)
+
+        final_mp_2 = [m for m in ws2.sent if m.get("room", {}).get("game_over") is True]
+        final_mp_3 = [m for m in ws3.sent if m.get("room", {}).get("game_over") is True]
+        assert len(final_mp_2) == 1 and len(final_mp_3) == 1
+        assert final_mp_2[0]["elo_summary"] is not None
+        assert final_mp_2[0]["elo_summary"]["is_ranked"] is True
+        assert db.get_or_init_rating(u2["id"], "timed_duel")["elo"] > 1000.0
+        assert db.get_or_init_rating(u3["id"], "timed_duel")["elo"] < 1000.0
+        assert mp_room.plugin_timer_task is None
+
+        await rm.shutdown()
+        db.close()
+
+    asyncio.run(scenario())
+
+
+def test_configure_room_is_atomic_on_invalid_config_and_connect_rollback(tmp_path):
+    async def scenario() -> None:
+        db = PlatformDB(tmp_path / "atomic.db")
+        u1 = db.create_user("atom_h", "AtomH", "h", "#e63946")
+        u2 = db.create_user("atom_g", "AtomG", "h", "#457b9d")
+        reg = _make_registry()
+
+        rm = RoomManager(reg, db, disconnect_timeout_sec=0.2, bot_step_delay_sec=0.05)
+        res = rm.create_room(
+            u1,
+            "catan",
+            mode="multiplayer",
+            visibility="public",
+            ranked=True,
+            max_players=4,
+            bot_difficulty="tactical",
+            config={"board_mode": "classic", "harbor_mode": "classic"},
+        )
+        code = res["room_code"]
+        rm.join_room(u2, code)
+        room = rm.rooms[code]
+        ws1 = _FakeWebSocket()
+        await rm.connect_socket(code, u1, ws1)
+
+        # Put a bot in seat 3; shrinking max_players=3 alongside invalid config must roll back EVERYTHING
+        await rm.handle_message(room, res["player_id"], {"type": "set_seat_bot", "seat_index": 3, "is_bot": True})
+        assert room.seats[3].is_bot is True
+
+        await rm.handle_message(
+            room,
+            res["player_id"],
+            {
+                "type": "configure_room",
+                "visibility": "private",
+                "ranked": False,
+                "max_players": 3,
+                "default_bot_difficulty": "casual",
+                "config": {"board_mode": "not_a_real_mode"},
+            },
+        )
+        assert ws1.sent[-1]["type"] == "error" and ws1.sent[-1]["code"] == "INVALID_CONFIG"
+        assert room.visibility == "public"
+        assert room.requested_ranked is True
+        assert room.max_players == 4
+        assert room.default_bot_difficulty == "tactical"
+        assert room.config == {"board_mode": "classic", "harbor_mode": "classic"}
+        assert room.seats[3].is_bot is True and room.seats[3].is_occupied()
+
+        # connect_socket rollback when initial _send_snapshot raises on dead newly-accepted socket
+        dead_ws = _FakeWebSocket(fail_on_send=True)
+        with pytest.raises(ConnectionResetError):
+            await rm.connect_socket(code, u2, dead_ws)
+        guest_seat = room.seat_by_user_id(u2["id"])
+        assert guest_seat is not None
+        assert guest_seat.connected is False
+        assert guest_seat.disconnected_at is not None
+        assert guest_seat.player_id not in room.sockets
+        # Host received updated state snapshot showing guest disconnected
+        assert ws1.sent[-1]["type"] == "state_snapshot"
+        assert ws1.sent[-1]["room"]["seats"][guest_seat.seat_index]["connected"] is False
+
+        await rm.shutdown()
+        db.close()
+
+    asyncio.run(scenario())
+
+
+def test_off_loop_create_and_join_cancel_tasks_thread_safely(tmp_path):
+    async def scenario() -> None:
+        db = PlatformDB(tmp_path / "threads.db")
+        u1 = db.create_user("thr1", "Thr1", "h", "#e63946")
+        u2 = db.create_user("thr2", "Thr2", "h", "#457b9d")
+        reg = _make_registry()
+
+        rm = RoomManager(reg, db, disconnect_timeout_sec=5.0, bot_step_delay_sec=0.05)
+        rm.startup(asyncio.get_running_loop())
+
+        r1 = rm.create_room(u1, "connect4", mode="multiplayer", visibility="public", ranked=True, max_players=2, bot_difficulty="tactical", config={})
+        code1 = r1["room_code"]
+        room1 = rm.rooms[code1]
+        ws1 = _FakeWebSocket()
+        await rm.connect_socket(code1, u1, ws1)
+        await rm.disconnect_socket(room1, r1["player_id"], ws1)
+        disc_task = room1.disconnect_tasks[r1["player_id"]]
+        assert not disc_task.done()
+
+        # Invoke create_room from a worker thread (auto-leaves code1 and cancels disc_task via call_soon_threadsafe)
+        r2 = await asyncio.to_thread(
+            rm.create_room,
+            u1,
+            "connect4",
+            "multiplayer",
+            "private",
+            False,
+            2,
+            "tactical",
+            {},
+        )
+        await asyncio.sleep(0.02)
+        assert disc_task.done()
+        assert code1 not in rm.rooms
+
+        # Also test off-loop join_room
+        joined = await asyncio.to_thread(rm.join_room, u2, r2["room_code"])
+        assert joined["room_code"] == r2["room_code"]
+        await asyncio.sleep(0.02)
+        assert rm.rooms[r2["room_code"]].seat_by_user_id(u2["id"]) is not None
 
         await rm.shutdown()
         db.close()
