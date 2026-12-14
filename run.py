@@ -1,9 +1,10 @@
-"""Single-command launcher for Catán 3D (prints localhost and local Wi-Fi URLs)."""
+"""Single-command launcher for the Boardgame Platform (prints localhost and local Wi-Fi URLs)."""
 
 from __future__ import annotations
 
 import os
 import socket
+
 import uvicorn
 
 
@@ -17,14 +18,14 @@ def _get_lan_ip() -> str:
 
 
 def main() -> None:
-    host = os.environ.get("CATAN_HOST", "0.0.0.0")
-    port = int(os.environ.get("CATAN_PORT", "8000"))
+    host = os.environ.get("PLATFORM_HOST") or os.environ.get("CATAN_HOST") or "0.0.0.0"
+    port = int(os.environ.get("PLATFORM_PORT") or os.environ.get("CATAN_PORT") or "8000")
     lan_ip = _get_lan_ip()
-    print("=" * 58)
-    print("  CATAN 3D — Servidor multijugador y solitario listo")
+    print("=" * 62)
+    print("  MESA DE JUEGOS — Plataforma multi-juego lista")
     print(f"  Local:   http://localhost:{port}")
     print(f"  Wi-Fi:   http://{lan_ip}:{port}")
-    print("=" * 58)
+    print("=" * 62)
     uvicorn.run("server.main:app", host=host, port=port, reload=False)
 
 
