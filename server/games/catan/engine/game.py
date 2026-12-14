@@ -5,8 +5,8 @@ from __future__ import annotations
 import random
 from typing import Any
 
-from server.engine.board import Board, generate_board
-from server.engine.constants import (
+from server.games.catan.engine.board import Board, generate_board
+from server.games.catan.engine.constants import (
     BANK_INITIAL_PER_RESOURCE,
     BUILD_COSTS,
     DEV_CARD_LABELS_ES,
@@ -16,11 +16,11 @@ from server.engine.constants import (
     RESOURCES,
     VP_CARD_NAMES,
 )
-from server.engine.longest_road import (
+from server.games.catan.engine.longest_road import (
     compute_player_longest_road,
     resolve_longest_road_holder,
 )
-from server.engine.models import (
+from server.games.catan.engine.models import (
     ActionError,
     CounterOffer,
     DevCard,

@@ -5,10 +5,10 @@ from __future__ import annotations
 import random
 from typing import Any
 
-from server.engine.constants import BUILD_COSTS, NUMBER_PIPS, RESOURCES
-from server.engine.game import CatanGame
-from server.engine.longest_road import compute_player_longest_road
-from server.engine.models import ActionError
+from server.games.catan.engine.constants import BUILD_COSTS, NUMBER_PIPS, RESOURCES
+from server.games.catan.engine.game import CatanGame
+from server.games.catan.engine.longest_road import compute_player_longest_road
+from server.games.catan.engine.models import ActionError
 
 
 def execute_action(

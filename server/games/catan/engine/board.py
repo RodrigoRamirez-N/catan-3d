@@ -6,7 +6,7 @@ import math
 import random
 from dataclasses import asdict, dataclass
 
-from server.engine.constants import (
+from server.games.catan.engine.constants import (
     AXIAL_DIRECTIONS,
     CLASSIC_BOARD_HEXES,
     HARBOR_COASTAL_EDGE_INDICES,

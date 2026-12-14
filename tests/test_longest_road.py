@@ -1,5 +1,5 @@
-from server.engine.board import generate_board
-from server.engine.longest_road import (
+from server.games.catan.engine.board import generate_board
+from server.games.catan.engine.longest_road import (
     compute_player_longest_road,
     resolve_longest_road_holder,
 )

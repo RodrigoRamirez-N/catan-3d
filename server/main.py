@@ -13,8 +13,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from server.engine.board import generate_board
-from server.engine.models import ActionError
+from server.games.catan.engine.board import generate_board
+from server.games.catan.engine.models import ActionError
 from server.rooms import RoomManager
 
 BASE_DIR = Path(__file__).resolve().parent.parent

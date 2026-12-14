@@ -1,6 +1,6 @@
 from collections import Counter
-from server.engine.board import generate_board
-from server.engine.constants import RESOURCES
+from server.games.catan.engine.board import generate_board
+from server.games.catan.engine.constants import RESOURCES
 
 
 def test_classic_board_exact_topology_and_counts():

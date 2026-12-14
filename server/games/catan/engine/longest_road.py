@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from server.engine.board import Board
+from server.games.catan.engine.board import Board
 
 
 def compute_player_longest_road(

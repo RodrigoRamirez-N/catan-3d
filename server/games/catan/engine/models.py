@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from server.engine.constants import (
+from server.core.models import ActionError
+from server.games.catan.engine.constants import (
     BUILD_COSTS,
     DEV_CARD_LABELS_ES,
     PIECE_LIMITS,
@@ -13,16 +14,7 @@ from server.engine.constants import (
 )
 
 if TYPE_CHECKING:
-    from server.engine.game import CatanGame
-
-
-class ActionError(Exception):
-    """Raised whenever a player or bot attempts an illegal Catan action."""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
-        self.message = message
+    from server.games.catan.engine.game import CatanGame
 
 
 @dataclass

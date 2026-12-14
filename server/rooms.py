@@ -11,10 +11,10 @@ from typing import Any
 
 from fastapi import WebSocket
 
-from server.ai.bot import CatanBot, execute_action
-from server.engine.constants import PLAYER_COLORS
-from server.engine.game import CatanGame
-from server.engine.models import ActionError
+from server.games.catan.ai.bot import CatanBot, execute_action
+from server.games.catan.engine.constants import PLAYER_COLORS
+from server.games.catan.engine.game import CatanGame
+from server.games.catan.engine.models import ActionError
 
 ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 BOT_NAMES = ("Valeria IA", "Marco IA", "Elena IA", "Tiberio IA")
