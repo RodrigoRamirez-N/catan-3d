@@ -3,7 +3,20 @@
 import time
 
 import pytest
+from fastapi import Response
 
+from server.core.auth import (
+    AVATAR_PALETTE,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    AuthService,
+    clear_session_cookie,
+    hash_password,
+    hash_session_token,
+    public_user_dict,
+    set_session_cookie,
+    verify_password,
+)
 from server.core.db import PlatformDB
 from server.core.models import ActionError, PlayerRanking
 
@@ -228,3 +241,129 @@ def test_db_memory_draws_peak_elo_and_pagination():
     assert [m["match_id"] for m in hist_page1] == ["m2"]
     assert [m["match_id"] for m in hist_page2] == ["m1"]
     db.close()
+
+
+def test_auth_register_login_logout_and_password_hashing(tmp_path):
+    db = PlatformDB(tmp_path / "auth.db")
+    auth = AuthService(db)
+
+    h1 = hash_password("secret123")
+    h2 = hash_password("secret123")
+    assert h1.startswith("scrypt$")
+    assert h1 != h2
+    assert "secret123" not in h1
+    assert verify_password("secret123", h1) is True
+    assert verify_password("wrong123", h1) is False
+    assert verify_password("secret123", "malformed") is False
+
+    user, tok1 = auth.register("  Jugador_1  ", "clave-segura")
+    assert user["username"] == "Jugador_1"
+    assert user["display_name"] == "Jugador_1"
+    assert user["avatar_color"] in AVATAR_PALETTE
+    assert "password_hash" not in user
+
+    raw_row = db.get_user_by_username("Jugador_1")
+    assert raw_row is not None
+    assert raw_row["password_hash"].startswith("scrypt$")
+    assert raw_row["password_hash"] != "clave-segura"
+
+    # Case-insensitive login
+    logged_user, tok2 = auth.login("jugador_1", "clave-segura")
+    assert logged_user["id"] == user["id"]
+    assert "password_hash" not in logged_user
+    assert tok2 != tok1
+
+    # Wrong password & unknown user
+    with pytest.raises(ActionError) as exc_bad_pw:
+        auth.login("Jugador_1", "otra-clave")
+    assert exc_bad_pw.value.code == "INVALID_CREDENTIALS"
+
+    with pytest.raises(ActionError) as exc_no_user:
+        auth.login("nadie", "clave-segura")
+    assert exc_no_user.value.code == "INVALID_CREDENTIALS"
+
+    # Token authentication (valid, None, empty, tampered, expired)
+    authed = auth.authenticate_token(tok1)
+    assert authed is not None
+    assert authed["id"] == user["id"]
+    assert "password_hash" not in authed
+
+    assert auth.authenticate_token(None) is None
+    assert auth.authenticate_token("") is None
+    assert auth.authenticate_token(tok1 + "tampered") is None
+    assert auth.authenticate_token("unknown-token") is None
+
+    db.create_session(hash_session_token("expired-raw-token"), user["id"], time.time() - 10)
+    assert auth.authenticate_token("expired-raw-token") is None
+
+    # Logout invalidates tok1 without affecting tok2
+    auth.logout(None)
+    auth.logout(tok1)
+    assert auth.authenticate_token(tok1) is None
+    assert auth.authenticate_token(tok2)["id"] == user["id"]
+    db.close()
+
+
+def test_auth_validation_rejects_bad_username_and_short_password(tmp_path):
+    db = PlatformDB(tmp_path / "auth_val.db")
+    auth = AuthService(db)
+
+    for bad_username in ["ab", "bad name!", "a" * 21, "user@mail", ""]:
+        with pytest.raises(ActionError) as exc:
+            auth.register(bad_username, "password123")
+        assert exc.value.code == "INVALID_USERNAME"
+
+    for bad_password in ["12345", "", "x" * 129]:
+        with pytest.raises(ActionError) as exc:
+            auth.register("Valid_User", bad_password)
+        assert exc.value.code == "INVALID_PASSWORD"
+
+    user, _ = auth.register("Jugador_1", "password123", display_name="  Nombre Muy Largo Que Excede Veinticuatro  ")
+    assert len(user["display_name"]) == 24
+    assert user["display_name"] == "Nombre Muy Largo Que Exc"
+
+    user_blank_dn, _ = auth.register("Jugador_2", "password123", display_name="   ")
+    assert user_blank_dn["display_name"] == "Jugador_2"
+
+    # Case-insensitive duplicate username rejected with USERNAME_TAKEN
+    with pytest.raises(ActionError) as exc_dup:
+        auth.register("JUGADOR_1", "password123")
+    assert exc_dup.value.code == "USERNAME_TAKEN"
+    db.close()
+
+
+def test_auth_cookie_helpers_and_public_user_dict():
+    sanitized = public_user_dict(
+        {
+            "id": 7,
+            "username": "alice",
+            "display_name": "Alice",
+            "password_hash": "scrypt$abc$def",
+            "avatar_color": "#d7a64d",
+            "created_at": 1234.5,
+        }
+    )
+    assert "password_hash" not in sanitized
+    assert sanitized == {
+        "id": 7,
+        "username": "alice",
+        "display_name": "Alice",
+        "avatar_color": "#d7a64d",
+        "created_at": 1234.5,
+    }
+
+    resp = Response()
+    set_session_cookie(resp, "raw-tok-123")
+    set_cookie_header = resp.headers["set-cookie"]
+    assert f"{SESSION_COOKIE_NAME}=raw-tok-123" in set_cookie_header
+    assert "httponly" in set_cookie_header.lower()
+    assert "samesite=lax" in set_cookie_header.lower()
+    assert "path=/" in set_cookie_header.lower()
+    assert f"max-age={SESSION_TTL_SECONDS}" in set_cookie_header.lower()
+
+    resp_clear = Response()
+    clear_session_cookie(resp_clear)
+    clear_header = resp_clear.headers["set-cookie"]
+    assert f"{SESSION_COOKIE_NAME}=" in clear_header
+    assert "max-age=0" in clear_header.lower()
+    assert "path=/" in clear_header.lower()
