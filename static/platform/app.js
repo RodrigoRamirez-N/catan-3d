@@ -27,7 +27,8 @@ class PlatformApp {
     this.lanIp = null;
 
     this.pendingInvite = null;
-    this.currentRoute = { view: 'catalog' };
+    this.currentRoute = { view: 'boot' };
+    this._navGeneration = 0;
 
     this.roomClient = null;
     this.activeRoomCode = null;
@@ -118,7 +119,7 @@ class PlatformApp {
       })
       .catch(() => {});
 
-    const parsed = this._parseLocation();
+    const parsed = this._parseUrl();
     const inviteCode = parsed.inviteCode;
 
     await this._loadGamesCatalog();
@@ -142,8 +143,7 @@ class PlatformApp {
       if (inviteCode) {
         this.pendingInvite = await this._fetchPublicInvite(inviteCode);
       }
-      this._showPlatformView();
-      this.authUI.render({ mode: 'login', pendingInvite: this.pendingInvite });
+      this._showAuthView({ mode: 'login', pendingInvite: this.pendingInvite });
       return;
     }
 
@@ -157,17 +157,20 @@ class PlatformApp {
     await this._renderRoute(parsed, { replaceUrl: true });
   }
 
-  _parseLocation() {
-    const pathname = window.location.pathname || '/';
-    const params = new URLSearchParams(window.location.search);
-    const queryRoom = (params.get('room') || '').trim().toUpperCase();
+  _parseUrl(pathOrHref = null) {
+    const url = pathOrHref
+      ? new URL(pathOrHref, window.location.origin)
+      : new URL(window.location.href);
+    const pathname = url.pathname || '/';
+    const queryRoom = (url.searchParams.get('room') || '').trim().toUpperCase();
 
     const roomMatch = pathname.match(/^\/rooms\/([^/]+)\/?$/i);
     if (roomMatch) {
+      const code = decodeURIComponent(roomMatch[1]).trim().toUpperCase();
       return {
         view: 'room',
-        code: decodeURIComponent(roomMatch[1]).trim().toUpperCase(),
-        inviteCode: decodeURIComponent(roomMatch[1]).trim().toUpperCase(),
+        code,
+        inviteCode: code,
       };
     }
 
@@ -193,6 +196,13 @@ class PlatformApp {
     }
 
     return { view: 'catalog', inviteCode: null };
+  }
+
+  _showAuthView({ mode = 'login', pendingInvite = this.pendingInvite } = {}) {
+    this._navGeneration += 1;
+    this.currentRoute = { view: 'auth' };
+    this._showPlatformView();
+    this.authUI.render({ mode, pendingInvite });
   }
 
   async _fetchPublicInvite(code) {
@@ -252,18 +262,19 @@ class PlatformApp {
       return;
     }
 
-    const parsed = this._parseLocation();
+    const parsed = this._parseUrl();
     if (parsed.view === 'game_hub' || parsed.view === 'profile') {
-      await this._renderRoute(parsed, { replaceUrl: true });
+      await this._renderRoute(parsed);
     } else {
       await this.navigate('/', { replaceUrl: true });
     }
   }
 
   async _logout() {
+    this._navGeneration += 1;
     const leavingUnstarted = Boolean(this.roomClient && this.activeRoomState && !this.activeRoomState.started);
-    this._teardownRoomConnection({ leaveRoom: leavingUnstarted });
     this.lobbyClient.disconnect();
+    await this._teardownRoomConnection({ leaveRoom: leavingUnstarted });
     try {
       await api.logout();
     } catch {
@@ -274,20 +285,19 @@ class PlatformApp {
     this.activeRoom = null;
     this.pendingInvite = null;
     this._setHistoryUrl('/', true);
-    this._showPlatformView();
-    this.authUI.render({ mode: 'login', pendingInvite: null });
+    this._showAuthView({ mode: 'login', pendingInvite: null });
   }
 
   _handleSessionExpired() {
     if (!this.currentUser) return;
+    this._navGeneration += 1;
     this._teardownRoomConnection({ leaveRoom: false });
     this.lobbyClient.disconnect();
     this.currentUser = null;
     this.ratings = [];
     this.activeRoom = null;
     this.toast('Tu sesión expiró. Inicia sesión nuevamente.', true);
-    this._showPlatformView();
-    this.authUI.render({ mode: 'login', pendingInvite: this.pendingInvite });
+    this._showAuthView({ mode: 'login', pendingInvite: this.pendingInvite });
   }
 
   _setHistoryUrl(path, replace = false) {
@@ -301,15 +311,31 @@ class PlatformApp {
     }
   }
 
+  async _leaveCurrentRoomIfNeeded(targetParsed) {
+    if (
+      !this.roomClient ||
+      (targetParsed.view === 'room' && targetParsed.code === this.activeRoomCode)
+    ) {
+      return;
+    }
+    const leavingUnstarted = Boolean(this.activeRoomState && !this.activeRoomState.started);
+    await this._teardownRoomConnection({ leaveRoom: leavingUnstarted });
+    await this._refreshMe();
+  }
+
   async navigate(path, { replaceUrl = false, highlightBanner = false } = {}) {
     if (!this.currentUser) {
-      this._showPlatformView();
-      this.authUI.render({ mode: 'login', pendingInvite: this.pendingInvite });
+      this._showAuthView();
       return;
     }
 
+    const navToken = ++this._navGeneration;
+    const targetParsed = this._parseUrl(path);
+    await this._leaveCurrentRoomIfNeeded(targetParsed);
+    if (this._navGeneration !== navToken || !this.currentUser) return;
+
     this._setHistoryUrl(path, replaceUrl);
-    const parsed = this._parseLocation();
+    const parsed = this._parseUrl();
     if (parsed.view === 'room' && parsed.code) {
       await this._enterRoom(parsed.code, { replaceUrl: true });
       return;
@@ -318,21 +344,19 @@ class PlatformApp {
   }
 
   async _onPopState() {
-    const parsed = this._parseLocation();
+    const navToken = ++this._navGeneration;
+    const parsed = this._parseUrl();
     if (!this.currentUser) {
       this.pendingInvite = parsed.inviteCode
         ? await this._fetchPublicInvite(parsed.inviteCode)
         : null;
-      this._showPlatformView();
-      this.authUI.render({ mode: 'login', pendingInvite: this.pendingInvite });
+      if (this._navGeneration !== navToken || this.currentUser) return;
+      this._showAuthView({ mode: 'login', pendingInvite: this.pendingInvite });
       return;
     }
 
-    if (this.roomClient && (parsed.view !== 'room' || parsed.code !== this.activeRoomCode)) {
-      const leavingUnstarted = Boolean(this.activeRoomState && !this.activeRoomState.started);
-      this._teardownRoomConnection({ leaveRoom: leavingUnstarted });
-      await this._refreshMe();
-    }
+    await this._leaveCurrentRoomIfNeeded(parsed);
+    if (this._navGeneration !== navToken || !this.currentUser) return;
 
     if (parsed.view === 'room' && parsed.code) {
       await this._enterRoom(parsed.code, { replaceUrl: true });
@@ -342,11 +366,14 @@ class PlatformApp {
   }
 
   async _renderRoute(parsed, { highlightBanner = false } = {}) {
+    const navGen = ++this._navGeneration;
     this._unmountActiveAdapter();
     this._showPlatformView();
 
     if (parsed.view === 'game_hub') {
       await this._loadGamesCatalog();
+      if (this._navGeneration !== navGen || !this.currentUser) return;
+
       const game = this.gamesById.get(parsed.gameId);
       if (!game || game.status !== 'available') {
         this.toast('Ese juego no está disponible en este momento.', true);
@@ -362,6 +389,7 @@ class PlatformApp {
       } catch {
         rooms = [];
       }
+      if (this._navGeneration !== navGen || !this.currentUser) return;
 
       this.gameHubUI.render({
         user: this.currentUser,
@@ -380,10 +408,14 @@ class PlatformApp {
       this.currentRoute = { view: 'profile' };
       this.lobbyClient.disconnect();
       await this._loadGamesCatalog();
+      if (this._navGeneration !== navGen || !this.currentUser) return;
+
       this.profileUI.renderLoading({ user: this.currentUser, activeRoom: this.activeRoom });
       try {
         const profile = await api.getUserProfile(this.currentUser.username);
-        if (this.currentRoute.view !== 'profile' || !this.currentUser) return;
+        if (this._navGeneration !== navGen || this.currentRoute.view !== 'profile' || !this.currentUser) {
+          return;
+        }
         this.profileUI.render({
           user: this.currentUser,
           profile,
@@ -393,6 +425,7 @@ class PlatformApp {
           highlightBanner,
         });
       } catch (err) {
+        if (this._navGeneration !== navGen || !this.currentUser) return;
         this.toast(err?.message || 'No se pudo cargar el perfil.', true);
       }
       return;
@@ -401,6 +434,8 @@ class PlatformApp {
     // Default: Catalog (/)
     this.currentRoute = { view: 'catalog' };
     await this._loadGamesCatalog();
+    if (this._navGeneration !== navGen || !this.currentUser) return;
+
     this.catalogUI.render({
       user: this.currentUser,
       games: this.games,
@@ -428,6 +463,7 @@ class PlatformApp {
   async _createRoom(gameId, payload, hooks = {}) {
     try {
       const res = await api.createRoom(gameId, payload);
+      if (!this.currentUser) return false;
       this._connectToJoinedRoom(res);
       return true;
     } catch (err) {
@@ -442,12 +478,20 @@ class PlatformApp {
 
     try {
       const res = await api.joinRoom(cleanCode);
+      if (!this.currentUser) return false;
       this._connectToJoinedRoom(res, { replaceUrl });
       return true;
     } catch (err) {
       await this._handleRoomActionError(err);
-      if (this.currentRoute.view !== 'game_hub' && this.currentRoute.view !== 'catalog') {
-        await this.navigate('/', { replaceUrl: true, highlightBanner: err?.code === 'ACTIVE_MATCH_IN_PROGRESS' });
+      const stayOnView =
+        this.currentRoute.view === 'game_hub' ||
+        this.currentRoute.view === 'catalog' ||
+        this.currentRoute.view === 'profile';
+      if (!stayOnView && this.currentUser) {
+        await this.navigate('/', {
+          replaceUrl: true,
+          highlightBanner: err?.code === 'ACTIVE_MATCH_IN_PROGRESS',
+        });
       }
       return false;
     }
@@ -470,6 +514,8 @@ class PlatformApp {
           activeRoom: this.activeRoom,
           highlightBanner: true,
         });
+      } else if (this.currentRoute.view === 'profile') {
+        await this._renderRoute({ view: 'profile' }, { highlightBanner: true });
       }
       return;
     }
@@ -480,6 +526,7 @@ class PlatformApp {
     const code = joinRes.room_code;
     const room = joinRes.room;
 
+    this._navGeneration += 1;
     this._teardownRoomConnection({ leaveRoom: false });
     this.lobbyClient.disconnect();
 
@@ -630,7 +677,7 @@ class PlatformApp {
 
   async leaveMatch() {
     const returnGameId = this.activeGameId;
-    this._teardownRoomConnection({ leaveRoom: false });
+    await this._teardownRoomConnection({ leaveRoom: false });
     await this._refreshMe();
     const target = returnGameId ? `/games/${encodeURIComponent(returnGameId)}` : '/';
     await this.navigate(target);
@@ -638,7 +685,7 @@ class PlatformApp {
 
   async _leaveWaitingRoom() {
     const returnGameId = this.activeGameId;
-    this._teardownRoomConnection({ leaveRoom: true });
+    await this._teardownRoomConnection({ leaveRoom: true });
     await this._refreshMe();
     const target = returnGameId ? `/games/${encodeURIComponent(returnGameId)}` : '/';
     await this.navigate(target);
@@ -677,16 +724,21 @@ class PlatformApp {
     await this.navigate(target);
   }
 
-  _teardownRoomConnection({ leaveRoom = false } = {}) {
+  async _teardownRoomConnection({ leaveRoom = false } = {}) {
     this._unmountActiveAdapter();
-    if (this.roomClient) {
-      this.roomClient.disconnect({ leaveRoom });
-      this.roomClient = null;
-    }
+    const client = this.roomClient;
+    this.roomClient = null;
     this.activeRoomCode = null;
     this.activeRoomState = null;
     this.activeGameId = null;
     this.activePlayerId = null;
+    if (!client) return;
+
+    if (leaveRoom) {
+      await client.disconnectAndWait({ leaveRoom: true, timeoutMs: 400 });
+    } else {
+      client.disconnect({ leaveRoom: false });
+    }
   }
 
   _unmountActiveAdapter() {

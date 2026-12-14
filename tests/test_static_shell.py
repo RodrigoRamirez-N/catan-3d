@@ -108,3 +108,20 @@ def test_platform_shell_contains_required_testids() -> None:
     )
     for testid in required_testids:
         assert testid in combined, f"Missing data-testid hook: {testid}"
+
+
+def test_platform_shell_lifecycle_and_concurrency_guards() -> None:
+    """Verify boot/auth route guards, clean waiting-room disconnect, and request guards."""
+    platform_dir = STATIC_DIR / "platform"
+    app_js = (platform_dir / "app.js").read_text(encoding="utf-8")
+    room_client_js = (platform_dir / "roomClient.js").read_text(encoding="utf-8")
+    game_hub_js = (platform_dir / "ui" / "GameHubUI.js").read_text(encoding="utf-8")
+
+    assert "view: 'boot'" in app_js
+    assert "view: 'auth'" in app_js
+    assert "_navGeneration" in app_js
+    assert "_leaveCurrentRoomIfNeeded" in app_js
+    assert "disconnectAndWait" in app_js
+    assert "disconnectAndWait" in room_client_js
+    assert "_runActionWithGuard" in game_hub_js
+

@@ -114,15 +114,81 @@ export class RoomClient {
         // Ignore send errors on closing
       }
     }
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onclose = null;
-    ws.onerror = null;
+    this._clearSocketHandlers(ws);
     try {
       ws.close(1000, 'Client disconnect');
     } catch {
       // Ignore already-closed socket
     }
+  }
+
+  disconnectAndWait({ leaveRoom = false, timeoutMs = 400 } = {}) {
+    this._intentionalClose = true;
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws || ws.readyState === WebSocket.CLOSED) {
+      return Promise.resolve();
+    }
+
+    if (!leaveRoom) {
+      this._clearSocketHandlers(ws);
+      try {
+        ws.close(1000, 'Client disconnect');
+      } catch {
+        // Ignore already-closed socket
+      }
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this._clearSocketHandlers(ws);
+        try {
+          if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+            ws.close(1000, 'Client disconnect');
+          }
+        } catch {
+          // Ignore close errors
+        }
+        resolve();
+      };
+
+      const timer = setTimeout(finish, timeoutMs);
+      this._clearSocketHandlers(ws);
+      ws.onclose = () => finish();
+      ws.onerror = () => finish();
+
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'leave_room' }));
+        } catch {
+          finish();
+        }
+      } else if (ws.readyState === WebSocket.CONNECTING) {
+        ws.onopen = () => {
+          try {
+            ws.send(JSON.stringify({ type: 'leave_room' }));
+          } catch {
+            finish();
+          }
+        };
+      } else {
+        finish();
+      }
+    });
+  }
+
+  _clearSocketHandlers(ws) {
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
   }
 }
 

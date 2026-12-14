@@ -32,6 +32,7 @@ export class GameHubUI {
     this.modalOpen = false;
     this.modalError = null;
     this.modalActiveCode = null;
+    this._requestPending = false;
   }
 
   render({
@@ -54,6 +55,7 @@ export class GameHubUI {
     this.modalOpen = false;
     this.modalError = null;
     this.modalActiveCode = null;
+    this._requestPending = false;
 
     this._renderFull({ highlightBanner });
   }
@@ -166,21 +168,27 @@ export class GameHubUI {
       this.cb.onHome?.();
     });
 
-    this.root.querySelector('[data-testid="btn-play-solo"]').addEventListener('click', () => {
+    const soloBtn = this.root.querySelector('[data-testid="btn-play-solo"]');
+    soloBtn.addEventListener('click', () => {
       const mp = Number(this.root.querySelector('#solo-max-players').value);
       const diff = this.root.querySelector('#solo-bot-diff').value;
       const defaultConfig = {};
       for (const field of g.config_schema || []) {
         defaultConfig[field.key] = field.default;
       }
-      this.cb.onCreateRoom?.(g.id, {
-        mode: 'solo',
-        visibility: 'private',
-        ranked: false,
-        max_players: mp,
-        bot_difficulty: diff,
-        config: defaultConfig,
-      });
+      this._runActionWithGuard(
+        soloBtn,
+        () =>
+          this.cb.onCreateRoom?.(g.id, {
+            mode: 'solo',
+            visibility: 'private',
+            ranked: false,
+            max_players: mp,
+            bot_difficulty: diff,
+            config: defaultConfig,
+          }),
+        'Iniciando...'
+      );
     });
 
     this.root.querySelector('[data-testid="btn-create-room"]').addEventListener('click', () => {
@@ -188,15 +196,16 @@ export class GameHubUI {
     });
 
     const joinInput = this.root.querySelector('[data-testid="input-join-code"]');
+    const joinCodeBtn = this.root.querySelector('[data-testid="btn-join-code"]');
     const triggerJoin = () => {
       const code = (joinInput.value || '').trim().toUpperCase();
       if (!code) {
         this.cb.onToast?.('Escribe un código de sala para unirte.', true);
         return;
       }
-      this.cb.onJoinRoom?.(code);
+      this._runActionWithGuard(joinCodeBtn, () => this.cb.onJoinRoom?.(code), 'Uniéndose...');
     };
-    this.root.querySelector('[data-testid="btn-join-code"]').addEventListener('click', triggerJoin);
+    joinCodeBtn.addEventListener('click', triggerJoin);
     joinInput.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') {
         ev.preventDefault();
@@ -303,9 +312,29 @@ export class GameHubUI {
 
     panel.querySelectorAll('[data-join-room-code]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.cb.onJoinRoom?.(btn.dataset.joinRoomCode);
+        const roomCode = btn.dataset.joinRoomCode;
+        this._runActionWithGuard(btn, () => this.cb.onJoinRoom?.(roomCode), 'Uniéndose...');
       });
     });
+  }
+
+  async _runActionWithGuard(btn, fn, pendingText = null) {
+    if (this._requestPending) return false;
+    this._requestPending = true;
+    const origText = btn ? btn.textContent : null;
+    if (btn) {
+      btn.disabled = true;
+      if (pendingText) btn.textContent = pendingText;
+    }
+    try {
+      return await fn();
+    } finally {
+      this._requestPending = false;
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        if (pendingText && origText !== null) btn.textContent = origText;
+      }
+    }
   }
 
   async _loadAndRenderLeaderboard() {
@@ -523,8 +552,7 @@ export class GameHubUI {
     const submitBtn = slot.querySelector('[data-testid="create-room-submit"]');
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Creando...';
+      if (this._requestPending) return;
 
       const payload = {
         mode: 'multiplayer',
@@ -535,19 +563,18 @@ export class GameHubUI {
         config: readConfigSchemaValues(slot, g.config_schema || []),
       };
 
-      const ok = await this.cb.onCreateRoom?.(g.id, payload, {
-        onConflictError: (msg, activeCode) => {
-          this.openCreateModal(msg, activeCode);
-        },
-      });
+      const ok = await this._runActionWithGuard(
+        submitBtn,
+        () =>
+          this.cb.onCreateRoom?.(g.id, payload, {
+            onConflictError: (msg, activeCode) => {
+              this.openCreateModal(msg, activeCode);
+            },
+          }),
+        'Creando...'
+      );
       if (ok && this.modalOpen) {
         this.closeCreateModal();
-      } else if (!ok && slot.isConnected) {
-        const btn = slot.querySelector('[data-testid="create-room-submit"]');
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = 'Crear Sala →';
-        }
       }
     });
   }
