@@ -117,4 +117,11 @@ export class SoundFX {
     osc.start(startTime);
     osc.stop(startTime + duration + 0.02);
   }
+
+  dispose() {
+    if (this.ctx && this.ctx.state !== 'closed') {
+      this.ctx.close().catch(() => {});
+    }
+    this.ctx = null;
+  }
 }

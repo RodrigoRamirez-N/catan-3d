@@ -12,6 +12,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
 import { OceanAndSky } from './OceanAndSky.js';
 import { buildHexTile } from './HexBuilder.js';
+import { disposeTerrainMaterialCache } from './TerrainMaterials.js';
 
 export const WORLD_SCALE = 2.35;
 
@@ -20,6 +21,7 @@ export class CatanScene {
     this.canvas = canvas;
     this.callbacks = callbacks; // { onTargetClick, onTargetHover }
     this.quality = 'epic'; // 'epic' | 'balanced'
+    this._disposed = false;
 
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.FogExp2('#132038', 0.0115);
@@ -343,10 +345,12 @@ export class CatanScene {
   }
 
   _bindEvents() {
-    window.addEventListener('resize', () => this._onResize());
     this._activePointers = new Set();
 
-    this.canvas.addEventListener('pointerdown', (e) => {
+    this._boundResize = () => this._onResize();
+    window.addEventListener('resize', this._boundResize);
+
+    this._boundPointerDown = (e) => {
       this._activePointers.add(e.pointerId);
       this._camLerp = null;
       this._celebrating = false;
@@ -363,9 +367,9 @@ export class CatanScene {
         pointerId: e.pointerId,
         button: e.button,
       };
-    });
+    };
 
-    this.canvas.addEventListener('pointermove', (e) => {
+    this._boundPointerMove = (e) => {
       if (e.pointerType === 'touch') return;
       // Pause hover picking while dragging or holding any mouse button (orbit/pan/zoom)
       if (this._downPos || (e.buttons && e.buttons !== 0)) {
@@ -384,21 +388,21 @@ export class CatanScene {
       if (this.callbacks.onTargetHover) {
         this.callbacks.onTargetHover(hit, e.clientX, e.clientY);
       }
-    });
+    };
 
-    this.canvas.addEventListener('pointerleave', () => {
+    this._boundPointerLeave = () => {
       if (this.piecesCtrl) this.piecesCtrl.setHoveredTarget(null);
       if (this.callbacks.onTargetHover) this.callbacks.onTargetHover(null, 0, 0);
-    });
+    };
 
-    this.canvas.addEventListener('pointercancel', (e) => {
+    this._boundPointerCancel = (e) => {
       this._activePointers.delete(e.pointerId);
       if (this._downPos?.pointerId === e.pointerId) {
         this._downPos = null;
       }
-    });
+    };
 
-    this.canvas.addEventListener('pointerup', (e) => {
+    this._boundPointerUp = (e) => {
       this._activePointers.delete(e.pointerId);
       const down = this._downPos;
       if (!down || down.pointerId !== e.pointerId) return;
@@ -411,7 +415,13 @@ export class CatanScene {
       if (!this.piecesCtrl || !this.piecesCtrl.hasActiveTargets()) return;
       const hit = this._pickTarget(e.clientX, e.clientY);
       this.handlePointerSelectOrConfirm(hit, pType);
-    });
+    };
+
+    this.canvas.addEventListener('pointerdown', this._boundPointerDown);
+    this.canvas.addEventListener('pointermove', this._boundPointerMove);
+    this.canvas.addEventListener('pointerleave', this._boundPointerLeave);
+    this.canvas.addEventListener('pointercancel', this._boundPointerCancel);
+    this.canvas.addEventListener('pointerup', this._boundPointerUp);
   }
 
   handlePointerSelectOrConfirm(hit, pointerType = 'mouse') {
@@ -463,8 +473,9 @@ export class CatanScene {
   }
 
   _onResize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    if (this._disposed) return;
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
@@ -474,6 +485,7 @@ export class CatanScene {
 
   _startLoop() {
     const tick = () => {
+      if (this._disposed) return;
       this._raf = requestAnimationFrame(tick);
       if (document.hidden) return;
       const dt = Math.min(this.clock.getDelta(), 0.05);
@@ -521,5 +533,108 @@ export class CatanScene {
       }
     };
     tick();
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this._raf !== null) {
+      cancelAnimationFrame(this._raf);
+      this._raf = null;
+    }
+
+    if (this._boundResize) {
+      window.removeEventListener('resize', this._boundResize);
+    }
+    if (this.canvas) {
+      if (this._boundPointerDown) this.canvas.removeEventListener('pointerdown', this._boundPointerDown);
+      if (this._boundPointerMove) this.canvas.removeEventListener('pointermove', this._boundPointerMove);
+      if (this._boundPointerUp) this.canvas.removeEventListener('pointerup', this._boundPointerUp);
+      if (this._boundPointerLeave) this.canvas.removeEventListener('pointerleave', this._boundPointerLeave);
+      if (this._boundPointerCancel) this.canvas.removeEventListener('pointercancel', this._boundPointerCancel);
+    }
+    this._activePointers?.clear();
+
+    if (this.oceanAndSky) {
+      this.oceanAndSky.dispose();
+      this.oceanAndSky = null;
+    }
+
+    this.controls?.dispose?.();
+    this.bloomPass?.dispose?.();
+    this.composer?.dispose?.();
+
+    const disposedGeos = new Set();
+    const disposedMats = new Set();
+    const disposedTex = new Set();
+    const texKeys = [
+      'map',
+      'alphaMap',
+      'aoMap',
+      'bumpMap',
+      'displacementMap',
+      'emissiveMap',
+      'envMap',
+      'lightMap',
+      'metalnessMap',
+      'normalMap',
+      'roughnessMap',
+      'specularMap',
+    ];
+
+    const disposeMaterial = (mat) => {
+      if (!mat || disposedMats.has(mat)) return;
+      disposedMats.add(mat);
+      for (const key of texKeys) {
+        const tex = mat[key];
+        if (tex && !disposedTex.has(tex)) {
+          disposedTex.add(tex);
+          tex.dispose?.();
+        }
+      }
+      if (mat.uniforms) {
+        for (const u of Object.values(mat.uniforms)) {
+          if (u?.value?.isTexture && !disposedTex.has(u.value)) {
+            disposedTex.add(u.value);
+            u.value.dispose?.();
+          }
+        }
+      }
+      mat.dispose?.();
+    };
+
+    this.scene?.traverse((obj) => {
+      if (obj.geometry && !disposedGeos.has(obj.geometry)) {
+        disposedGeos.add(obj.geometry);
+        obj.geometry.dispose?.();
+      }
+      if (Array.isArray(obj.material)) {
+        obj.material.forEach(disposeMaterial);
+      } else if (obj.material) {
+        disposeMaterial(obj.material);
+      }
+    });
+
+    if (this.scene?.environment) {
+      this.scene.environment.dispose?.();
+      this.scene.environment = null;
+    }
+    if (this._envRT) {
+      this._envRT.dispose?.();
+      this._envRT = null;
+    }
+    if (this.sunLight?.shadow?.map) {
+      this.sunLight.shadow.map.dispose();
+      this.sunLight.shadow.map = null;
+    }
+
+    disposeTerrainMaterialCache();
+    this.hexEntries.clear();
+    this.boardData = null;
+    this.piecesCtrl = null;
+    this.diceCtrl = null;
+    this.animQueue = null;
+
+    this.renderer?.dispose?.();
   }
 }

@@ -43,6 +43,68 @@ def test_spa_routes_and_platform_assets_serve_ok(tmp_path: Path) -> None:
             assert res.status_code == 200, f"Missing {asset}"
 
 
+def test_game_adapters_and_assets_serve_ok(tmp_path: Path) -> None:
+    """Verify Catán 3D and Conecta 4 frontend adapters/assets serve 200 OK and legacy main.js is removed."""
+    app = create_app(db_path=tmp_path / "ui_games.db")
+    with TestClient(app) as client:
+        for asset in (
+            "/static/games/catan/adapter.js",
+            "/static/games/catan/audio.js",
+            "/static/games/catan/scene/CatanScene.js",
+            "/static/games/catan/scene/PiecesBuilder.js",
+            "/static/games/catan/scene/Dice3D.js",
+            "/static/games/catan/scene/Animations.js",
+            "/static/games/catan/scene/HexBuilder.js",
+            "/static/games/catan/scene/OceanAndSky.js",
+            "/static/games/catan/scene/TerrainMaterials.js",
+            "/static/games/catan/ui/HudUI.js",
+            "/static/games/catan/ui/ModalsUI.js",
+            "/static/games/connect4/adapter.js",
+            "/static/games/connect4/connect4.css",
+        ):
+            res = client.get(asset)
+            assert res.status_code == 200, f"Missing {asset}"
+
+        for legacy in ("/static/js/main.js", "/static/js/ui/LobbyUI.js"):
+            res = client.get(legacy)
+            assert res.status_code == 404, f"Legacy file should be removed: {legacy}"
+
+    assert not (STATIC_DIR / "js" / "main.js").exists()
+    assert not (STATIC_DIR / "js" / "ui" / "LobbyUI.js").exists()
+
+
+def test_game_adapters_implement_lifecycle_and_contract_testids() -> None:
+    """Verify both game adapters export createGameAdapter/lifecycle hooks and required testids."""
+    catan_dir = STATIC_DIR / "games" / "catan"
+    connect4_dir = STATIC_DIR / "games" / "connect4"
+
+    catan_adapter = (catan_dir / "adapter.js").read_text(encoding="utf-8")
+    catan_scene = (catan_dir / "scene" / "CatanScene.js").read_text(encoding="utf-8")
+    catan_modals = (catan_dir / "ui" / "ModalsUI.js").read_text(encoding="utf-8")
+    catan_hud = (catan_dir / "ui" / "HudUI.js").read_text(encoding="utf-8")
+    c4_adapter = (connect4_dir / "adapter.js").read_text(encoding="utf-8")
+
+    for src in (catan_adapter, c4_adapter):
+        assert "export function createGameAdapter()" in src
+        assert "mount(" in src
+        assert "onState(" in src
+        assert "unmount(" in src
+
+    assert "dispose()" in catan_scene
+    assert "_boundResize" in catan_scene
+    assert "removeEventListener" in catan_scene
+    assert "cancelAnimationFrame" in catan_scene
+    assert "dispose()" in catan_hud
+
+    for hook in ("btn-stay-game", "btn-leave-temp", "btn-abandon-match", "btn-vote-abort", "btn-back-hub", "btn-rematch"):
+        assert hook in catan_modals, f"Missing Catán modal hook: {hook}"
+        assert hook in c4_adapter, f"Missing Conecta 4 hook: {hook}"
+
+    for hook in ("c4-col-", "btn-resign", "btn-leave-game", "c4-elo-summary", "btn-banner-vote-abort"):
+        assert hook in c4_adapter, f"Missing Conecta 4 hook: {hook}"
+
+
+
 def test_platform_shell_has_no_game_specific_branches() -> None:
     """Verify platform shell core & UI components contain zero game-specific conditionals."""
     platform_dir = STATIC_DIR / "platform"

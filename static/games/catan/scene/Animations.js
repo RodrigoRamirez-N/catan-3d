@@ -60,11 +60,13 @@ export class AnimationQueue {
 
     this.fxGroup = new THREE.Group();
     this.sceneCtrl.scene.add(this.fxGroup);
-    this.labelContainer = document.getElementById('floating-labels');
+    this.labelContainer = hudCallbacks.labelContainer || document.getElementById('floating-labels');
 
     this.queue = [];
     this.processing = false;
     this.effects = []; // Active frame-driven 3D FX objects
+    this._waitResolvers = new Map();
+    this._drainToken = 0;
     this.viewerId = null;
     this.lastGameView = null;
   }
@@ -75,8 +77,14 @@ export class AnimationQueue {
   }
 
   clear() {
+    this._drainToken += 1;
     this.queue = [];
     this.processing = false;
+    for (const [timerId, resolve] of this._waitResolvers.entries()) {
+      clearTimeout(timerId);
+      resolve();
+    }
+    this._waitResolvers.clear();
     if (this.diceCtrl && this.diceCtrl.cancel) {
       this.diceCtrl.cancel();
     }
@@ -107,8 +115,9 @@ export class AnimationQueue {
   }
 
   async _drain() {
+    const token = this._drainToken;
     this.processing = true;
-    while (this.queue.length > 0) {
+    while (this.queue.length > 0 && token === this._drainToken) {
       const ev = this.queue.shift();
       // Gently speed up if several events queued during rapid bot play
       const speed = this.queue.length > 4 ? 1.45 : 1.0;
@@ -117,8 +126,11 @@ export class AnimationQueue {
       } catch (err) {
         console.warn('Animation event warning:', err);
       }
+      if (token !== this._drainToken) break;
     }
-    this.processing = false;
+    if (token === this._drainToken) {
+      this.processing = false;
+    }
   }
 
   async _playEvent(ev, speed) {
@@ -199,7 +211,17 @@ export class AnimationQueue {
   }
 
   _wait(ms) {
-    return new Promise((r) => setTimeout(r, ms));
+    return new Promise((resolve) => {
+      let timerId = null;
+      const done = () => {
+        if (timerId !== null) {
+          this._waitResolvers.delete(timerId);
+        }
+        resolve();
+      };
+      timerId = setTimeout(done, ms);
+      this._waitResolvers.set(timerId, done);
+    });
   }
 
   _spawnFloatingLabel(worldPos, text, colorHex) {

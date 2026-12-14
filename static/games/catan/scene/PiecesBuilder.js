@@ -49,13 +49,13 @@ export class PiecesBuilder {
   }
 
   clearAll() {
-    while (this.piecesGroup.children.length > 0) {
-      this.piecesGroup.remove(this.piecesGroup.children[0]);
-    }
+    this._disposeGroupChildren(this.piecesGroup);
     this.settlementMeshes.clear();
     this.roadMeshes.clear();
     this.robberGroup = null;
     this.robberAura = null;
+    this.robberHexId = null;
+    this.animatingRobber = false;
     this.clearTargets();
   }
 

@@ -494,3 +494,35 @@ export function getTerrainMaterialSet(quality = 'epic') {
   }
   return _cache.get(key);
 }
+
+export function disposeTerrainMaterialCache() {
+  const disposedMats = new Set();
+  const disposedTex = new Set();
+  const disposeMat = (mat) => {
+    if (!mat || disposedMats.has(mat)) return;
+    disposedMats.add(mat);
+    for (const key of ['map', 'bumpMap', 'roughnessMap', 'emissiveMap']) {
+      const tex = mat[key];
+      if (tex && !disposedTex.has(tex)) {
+        disposedTex.add(tex);
+        tex.dispose?.();
+      }
+    }
+    mat.dispose?.();
+  };
+
+  for (const set of _cache.values()) {
+    if (set.ground) {
+      Object.values(set.ground).forEach(disposeMat);
+    }
+    for (const val of Object.values(set)) {
+      if (val?.isMaterial) {
+        disposeMat(val);
+      } else if (val?.isTexture && !disposedTex.has(val)) {
+        disposedTex.add(val);
+        val.dispose?.();
+      }
+    }
+  }
+  _cache.clear();
+}

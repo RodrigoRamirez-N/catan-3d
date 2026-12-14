@@ -471,6 +471,32 @@ export class OceanAndSky {
   }
 
   dispose() {
+    const disposedGeos = new Set();
+    const disposedMats = new Set();
+    const disposedTex = new Set();
+    this.group.traverse((obj) => {
+      if (obj.geometry && !disposedGeos.has(obj.geometry)) {
+        disposedGeos.add(obj.geometry);
+        obj.geometry.dispose?.();
+      }
+      const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+      for (const m of mats) {
+        if (!m || disposedMats.has(m)) continue;
+        disposedMats.add(m);
+        for (const k of ['map', 'emissiveMap', 'bumpMap', 'roughnessMap']) {
+          const t = m[k];
+          if (t && !disposedTex.has(t)) {
+            disposedTex.add(t);
+            t.dispose?.();
+          }
+        }
+        m.dispose?.();
+      }
+    });
+    this.clouds = [];
+    this.boats = [];
+    this.motes = null;
+    this.oceanUniforms = null;
     this.scene.remove(this.group);
   }
 }

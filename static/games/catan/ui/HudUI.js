@@ -71,16 +71,19 @@ function phaseText(game, selfId) {
 }
 
 export class HudUI {
-  constructor(callbacks) {
+  constructor(callbacks, rootContainer = document) {
+    const q = (sel) => rootContainer.querySelector(sel);
+    this.rootContainer = rootContainer;
     this.cb = callbacks;
-    this.root = document.getElementById('hud-root');
-    this.topEl = document.getElementById('hud-top');
-    this.bottomEl = document.getElementById('hud-bottom');
-    this.pausedEl = document.getElementById('paused-banner');
-    this.awardEl = document.getElementById('award-banner');
-    this.tradesEl = document.getElementById('floating-trades');
-    this.logEl = document.getElementById('hud-log-drawer');
-    this.statsEl = document.getElementById('hud-stats-drawer');
+    this.root = q('#hud-root');
+    this.topEl = q('#hud-top');
+    this.bottomEl = q('#hud-bottom');
+    this.pausedEl = q('#paused-banner');
+    this.abortEl = q('#abort-banner');
+    this.awardEl = q('#award-banner');
+    this.tradesEl = q('#floating-trades');
+    this.logEl = q('#hud-log-drawer');
+    this.statsEl = q('#hud-stats-drawer');
 
     this.logCollapsed = true;
     this.statsCollapsed = true;
@@ -91,6 +94,14 @@ export class HudUI {
     this.quality = 'epic';
     this.muted = false;
     this._tradeTimerInterval = null;
+    this._awardTimer = null;
+  }
+
+  dispose() {
+    clearInterval(this._tradeTimerInterval);
+    this._tradeTimerInterval = null;
+    clearTimeout(this._awardTimer);
+    this._awardTimer = null;
   }
 
   show() {
@@ -177,6 +188,7 @@ export class HudUI {
     this._lastRollTotal = game.last_dice ? game.last_dice[0] + game.last_dice[1] : null;
     this._renderTop(room, game, selfId);
     this._renderPaused(room, selfId);
+    this._renderAbortBanner(room, game, selfId);
     this._renderFloatingTrades(game, selfId);
     this._renderLog();
     this._renderDiceStats();
@@ -234,6 +246,9 @@ export class HudUI {
       <div class="scoreboard">${playersHtml}</div>
 
       <div class="panel top-tools" style="padding:5px 8px;">
+        <span class="hud-mode-badge ${room.is_ranked ? 'ranked' : 'casual'}" data-testid="hud-mode-badge">
+          ${room.is_ranked ? '🏆 Ranked' : '🎮 Casual'}
+        </span>
         <button class="btn btn-icon" data-cam="iso" title="Vista Isométrica">🎥 Iso</button>
         <button class="btn btn-icon" data-cam="top" title="Vista Cenital Táctica">🗺 Cenital</button>
         <button class="btn btn-icon" data-cam="reset" title="Centrar Isla">⌖</button>
@@ -241,7 +256,7 @@ export class HudUI {
         <button class="btn btn-icon" id="btn-mute" title="Sonido">${this.muted ? '🔇' : '🔊'}</button>
         <button class="btn btn-icon" id="btn-costs" title="Costos y reglas">📖</button>
         ${isHost ? `<button class="btn btn-icon" id="btn-host-ctrl" title="Control de sala / pausa">⚙️</button>` : ''}
-        <button class="btn btn-icon btn-danger" id="btn-exit-game" data-testid="btn-exit-game" title="Volver al Lobby">🚪 Salir</button>
+        <button class="btn btn-icon btn-danger" id="btn-exit-game" data-testid="btn-exit-game" title="Opciones de salida">🚪 Salir</button>
       </div>
     `;
 
@@ -269,6 +284,40 @@ export class HudUI {
     `;
     const btn = this.pausedEl.querySelector('#btn-resume-inline');
     if (btn) btn.addEventListener('click', () => this.cb.onResumeRoom());
+  }
+
+  _renderAbortBanner(room, game, selfId) {
+    if (!this.abortEl) return;
+    const votes = Array.isArray(room?.abort_votes) ? room.abort_votes : [];
+    const show = Boolean(
+      room?.is_ranked &&
+        room?.mode === 'multiplayer' &&
+        game?.phase !== 'GAME_OVER' &&
+        votes.length > 0
+    );
+    if (!show) {
+      this.abortEl.classList.add('hidden');
+      this.abortEl.innerHTML = '';
+      return;
+    }
+    const humanCount =
+      Number(
+        room.human_count ??
+          (room.seats || []).filter((s) => s.player_id && !s.is_bot).length
+      ) || 2;
+    const alreadyVoted = votes.includes(selfId);
+    const voterNames = votes
+      .map((pid) => game.players.find((p) => p.id === pid)?.name || pid)
+      .join(', ');
+    this.abortEl.classList.remove('hidden');
+    this.abortEl.innerHTML = `
+      <span>⚠️ Cancelación Ranked solicitada (${votes.length}/${humanCount}${voterNames ? ` · ${esc(voterNames)}` : ''})</span>
+      <button id="btn-banner-vote-abort" data-testid="btn-banner-vote-abort" class="btn btn-icon ${alreadyVoted ? '' : 'btn-danger'}">
+        ${alreadyVoted ? 'Retirar voto' : 'Votar cancelar'}
+      </button>
+    `;
+    const btn = this.abortEl.querySelector('#btn-banner-vote-abort');
+    if (btn) btn.addEventListener('click', () => this.cb.onVoteAbort?.(!alreadyVoted));
   }
 
   _renderFloatingTrades(game, selfId) {

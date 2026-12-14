@@ -15,7 +15,8 @@ function esc(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export class ModalsUI {
@@ -538,6 +539,11 @@ export class ModalsUI {
         </button>
       </div>
       <div class="field-label" style="margin-bottom:8px;">Jugadores humanos (relevo temporal por bot si llevan &gt;60s desconectados)</div>
+      ${
+        room.is_ranked
+          ? '<p class="seat-meta" style="color:#ffd87a;margin-bottom:8px;">⚠️ Activar un relevo por bot en una partida Ranked anula el cambio de ELO.</p>'
+          : ''
+      }
       <div style="display:flex;flex-direction:column;gap:8px;">
         ${humanSeats
           .map(
@@ -578,11 +584,19 @@ export class ModalsUI {
     );
   }
 
-  // 9. Victory Screen (Reveals Hidden VP Cards & Stats)
-  openVictory(room, game, selfId) {
+  // 9. Victory Screen (Reveals Hidden VP Cards, Stats & ELO Delta)
+  openVictory(room, game, selfId, eloSummary = null) {
     const winner = game.players.find((p) => p.id === game.winner_id);
     const isHost = room.host_id === selfId;
     const sorted = [...game.players].sort((a, b) => (b.total_vp || b.visible_vp) - (a.total_vp || a.visible_vp));
+    const isRanked = Boolean(eloSummary?.is_ranked);
+    const eloMap = new Map(
+      (Array.isArray(eloSummary?.players) ? eloSummary.players : []).map((ep) => [ep.player_id, ep])
+    );
+
+    const modeSummaryHtml = isRanked
+      ? '<span class="plat-badge ranked" data-testid="victory-elo-mode">🏆 Partida Ranked · ELO actualizado</span>'
+      : '<span class="plat-badge casual" data-testid="victory-elo-mode">🎮 Partida Casual (sin cambio de ELO)</span>';
 
     this._open(
       'victory',
@@ -591,11 +605,24 @@ export class ModalsUI {
         <h2 class="modal-title">🏆 ¡${esc(winner?.name || '')} conquista Catán!</h2>
         <button class="btn btn-icon" data-close-modal>✕</button>
       </div>
-      <p class="seat-meta">Clasificación final con todas las cartas ocultas de Punto de Victoria reveladas:</p>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <p class="seat-meta">Clasificación final con cartas ocultas de Punto de Victoria reveladas:</p>
+        ${modeSummaryHtml}
+      </div>
       <div class="victory-standings">
         ${sorted
           .map((p) => {
             const vpCards = (p.revealed_vp_cards || []).map((c) => c.name).join(', ');
+            const eloEntry = eloMap.get(p.id);
+            let eloHtml = '';
+            if (isRanked && eloEntry && eloEntry.before != null && eloEntry.after != null && eloEntry.delta != null) {
+              const before = Math.round(Number(eloEntry.before));
+              const after = Math.round(Number(eloEntry.after));
+              const delta = Math.round(Number(eloEntry.delta));
+              const sign = delta > 0 ? '+' : '';
+              const cls = delta > 0 ? 'elo-pos' : delta < 0 ? 'elo-neg' : 'seat-meta';
+              eloHtml = `<div class="${cls}" style="font-size:0.8rem;" data-testid="victory-elo-${esc(p.id)}">${before} → ${after} (${sign}${delta})</div>`;
+            }
             return `
               <div class="standing-row ${p.id === game.winner_id ? 'winner' : ''}">
                 <div class="seat-left">
@@ -607,6 +634,7 @@ export class ModalsUI {
                       ${p.has_largest_army ? '⚔️ Gran Ejército · ' : ''}
                       ${vpCards ? `Cartas PV: ${esc(vpCards)}` : `Caballeros: ${p.played_knights} · Ruta: ${p.longest_road_length}`}
                     </div>
+                    ${eloHtml}
                   </div>
                 </div>
                 <strong style="font-size:1.15rem;color:var(--gold);">★ ${p.total_vp ?? p.visible_vp} PV</strong>
@@ -616,8 +644,8 @@ export class ModalsUI {
           .join('')}
       </div>
       <div class="modal-footer">
-        <button id="btn-vic-lobby" class="btn">Volver al Lobby</button>
-        ${isHost ? `<button id="btn-vic-rematch" class="btn btn-primary">🎲 Revancha</button>` : ''}
+        <button id="btn-vic-lobby" data-testid="btn-back-hub" class="btn">Volver al Hub</button>
+        ${isHost ? `<button id="btn-vic-rematch" data-testid="btn-rematch" class="btn btn-primary">🎲 Revancha</button>` : ''}
       </div>
       `,
       true
@@ -636,8 +664,33 @@ export class ModalsUI {
     }
   }
 
-  // 10. Confirm Leaving Active Match
-  openConfirmLeave(onConfirm) {
+  // 10. Confirm Leaving Active Match (Temporary Exit, Abandon, or Ranked Abort Vote)
+  openConfirmLeave(room, selfId, callbacks = {}) {
+    const isRankedMulti = Boolean(room?.is_ranked && room?.mode === 'multiplayer');
+    const canAbandon = !isRankedMulti && (room?.mode === 'solo' || room?.host_id === selfId);
+    const abortVotes = Array.isArray(room?.abort_votes) ? room.abort_votes : [];
+    const alreadyVoted = abortVotes.includes(selfId);
+    const humanCount =
+      Number(
+        room?.human_count ??
+          (room?.seats || []).filter((s) => s.player_id && !s.is_bot).length
+      ) || 2;
+
+    let actionBtnHtml = '';
+    if (canAbandon) {
+      actionBtnHtml = `<button id="btn-abandon-match" data-testid="btn-abandon-match" class="btn btn-danger">Abandonar partida</button>`;
+    } else if (isRankedMulti) {
+      actionBtnHtml = `<button id="btn-vote-abort" data-testid="btn-vote-abort" class="btn btn-danger">${
+        alreadyVoted ? 'Retirar voto de cancelación' : 'Votar cancelar partida'
+      } (${abortVotes.length}/${humanCount})</button>`;
+    }
+
+    const descText = isRankedMulti
+      ? 'Puedes salir temporalmente al Hub y retomar la partida cuando quieras, o votar para cancelarla por acuerdo unánime de los jugadores humanos.'
+      : canAbandon
+      ? 'Puedes salir temporalmente (la partida sigue en curso para retomarla desde el Hub) o abandonar la partida definitivamente.'
+      : 'Puedes salir temporalmente al Hub y retomar la partida mientras siga en curso.';
+
     this._open(
       'confirm_leave',
       `
@@ -646,18 +699,27 @@ export class ModalsUI {
         <button class="btn btn-icon" data-close-modal>✕</button>
       </div>
       <p class="seat-meta" style="line-height:1.5;margin-bottom:14px;">
-        Al salir al Lobby cerrarás tu sesión en esta partida. Si solo necesitas refrescar la conexión, recarga la página para reconectarte automáticamente.
+        ${esc(descText)}
       </p>
-      <div class="modal-footer">
+      <div class="modal-footer" style="flex-wrap:wrap;">
         <button class="btn" data-close-modal data-testid="btn-stay-game">Seguir jugando</button>
-        <button id="btn-confirm-leave" data-testid="btn-confirm-leave" class="btn btn-danger">🚪 Salir al Lobby</button>
+        <button id="btn-leave-temp" data-testid="btn-leave-temp" class="btn">Salir temporalmente</button>
+        ${actionBtnHtml}
       </div>
       `,
       true
     );
-    this.root.querySelector('#btn-confirm-leave').addEventListener('click', () => {
+    this.root.querySelector('#btn-leave-temp')?.addEventListener('click', () => {
       this.close();
-      if (onConfirm) onConfirm();
+      callbacks.onLeaveTemp?.();
+    });
+    this.root.querySelector('#btn-abandon-match')?.addEventListener('click', () => {
+      this.close();
+      callbacks.onAbandonMatch?.();
+    });
+    this.root.querySelector('#btn-vote-abort')?.addEventListener('click', () => {
+      this.close();
+      callbacks.onVoteAbort?.(!alreadyVoted);
     });
   }
 }
