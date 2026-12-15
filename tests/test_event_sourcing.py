@@ -26,14 +26,19 @@ from server.games.connect4.plugin import Connect4Plugin
 class _FakeWebSocket:
     """Minimal async WebSocket test double capturing sent payloads and close codes."""
 
-    def __init__(self, fail_on_send: bool = False) -> None:
+    def __init__(self, fail_on_send: bool = False, on_accept: Any = None) -> None:
         self.accepted: bool = False
         self.closed: tuple[int, str] | None = None
         self.sent: list[dict[str, Any]] = []
         self.fail_on_send: bool = fail_on_send
+        self.on_accept: Any = on_accept
 
     async def accept(self) -> None:
         self.accepted = True
+        if self.on_accept is not None:
+            res = self.on_accept()
+            if asyncio.iscoroutine(res):
+                await res
 
     async def send_json(self, data: dict[str, Any]) -> None:
         await asyncio.sleep(0)
@@ -823,6 +828,272 @@ def test_off_loop_create_and_join_cancel_tasks_thread_safely(tmp_path):
         assert joined["room_code"] == r2["room_code"]
         await asyncio.sleep(0.02)
         assert rm.rooms[r2["room_code"]].seat_by_user_id(u2["id"]) is not None
+
+        await rm.shutdown()
+        db.close()
+
+    asyncio.run(scenario())
+
+
+def test_handle_message_queued_behind_abandon_or_leave_does_not_mutate_or_append(tmp_path):
+    async def scenario() -> None:
+        db = PlatformDB(tmp_path / "queued_msg.db")
+        u1 = db.create_user("qm1", "QM1", "h", "#e63946")
+        u2 = db.create_user("qm2", "QM2", "h", "#457b9d")
+        reg = _make_registry()
+
+        rm = RoomManager(reg, db, disconnect_timeout_sec=5.0, bot_step_delay_sec=0.5)
+
+        # 1. Solo game: drop_disc queued behind abandon_match must NOT mutate or append to match_actions
+        solo = rm.create_room(
+            u1,
+            "connect4",
+            mode="solo",
+            visibility="private",
+            ranked=False,
+            max_players=2,
+            bot_difficulty="casual",
+            config={"board_size": "classic", "first_player": "host"},
+        )
+        code = solo["room_code"]
+        room = rm.rooms[code]
+        pid = solo["player_id"]
+        ws1 = _FakeWebSocket()
+        await rm.connect_socket(code, u1, ws1)
+
+        await room.lock.acquire()
+        abandon_task = asyncio.create_task(rm.handle_message(room, pid, {"type": "abandon_match"}))
+        queued_move = asyncio.create_task(rm.handle_message(room, pid, {"type": "drop_disc", "column": 3}))
+        await asyncio.sleep(0)
+        room.lock.release()
+        await asyncio.gather(abandon_task, queued_move)
+
+        assert code not in rm.rooms
+        assert room.action_seq == 0
+        assert room.game.move_count == 0
+        assert db.get_match_actions(room.match_id) == []
+        assert db.list_user_matches(u1["id"], game_id="connect4")[0]["status"] == "abandoned"
+
+        # 2. Waiting room: message queued behind leave_room must NOT execute or error after detachment
+        mp = rm.create_room(
+            u1,
+            "connect4",
+            mode="multiplayer",
+            visibility="public",
+            ranked=True,
+            max_players=2,
+            bot_difficulty="tactical",
+            config={},
+        )
+        mp_code = mp["room_code"]
+        joined = rm.join_room(u2, mp_code)
+        mp_room = rm.rooms[mp_code]
+        p2_id = joined["player_id"]
+        ws_h, ws_g = _FakeWebSocket(), _FakeWebSocket()
+        await rm.connect_socket(mp_code, u1, ws_h)
+        await rm.connect_socket(mp_code, u2, ws_g)
+
+        await mp_room.lock.acquire()
+        leave_task = asyncio.create_task(rm.handle_message(mp_room, p2_id, {"type": "leave_room"}))
+        stale_task = asyncio.create_task(rm.handle_message(mp_room, p2_id, {"type": "start_game"}))
+        await asyncio.sleep(0)
+        mp_room.lock.release()
+        await asyncio.gather(leave_task, stale_task)
+
+        assert mp_room.game is None
+        assert mp_room.seat_by_player_id(p2_id) is None
+        assert not any(m.get("type") == "error" for m in ws_g.sent)
+
+        await rm.shutdown()
+        db.close()
+
+    asyncio.run(scenario())
+
+
+def test_connect_socket_reverifies_room_and_seat_after_accept_and_preserves_gameover_temp_bot(tmp_path):
+    async def scenario() -> None:
+        db = PlatformDB(tmp_path / "connect_reverify.db")
+        u1 = db.create_user("cr1", "CR1", "h", "#e63946")
+        u2 = db.create_user("cr2", "CR2", "h", "#457b9d")
+        reg = _make_registry()
+
+        rm = RoomManager(reg, db, disconnect_timeout_sec=0.05, bot_step_delay_sec=0.5)
+
+        # 1. Room abandoned/removed mid-accept -> closes 4004 and returns None
+        solo = rm.create_room(
+            u1,
+            "connect4",
+            mode="solo",
+            visibility="private",
+            ranked=False,
+            max_players=2,
+            bot_difficulty="casual",
+            config={"first_player": "host"},
+        )
+        solo_code = solo["room_code"]
+        solo_room = rm.rooms[solo_code]
+        ws_room_gone = _FakeWebSocket(
+            on_accept=lambda: rm.handle_message(solo_room, solo["player_id"], {"type": "abandon_match"})
+        )
+        res_gone = await rm.connect_socket(solo_code, u1, ws_room_gone)
+        assert res_gone is None
+        assert ws_room_gone.accepted is True
+        assert ws_room_gone.closed is not None and ws_room_gone.closed[0] == 4004
+        assert ws_room_gone.sent == []
+
+        # 2. Seat detached mid-accept while room still exists -> closes 4003 and returns None
+        wait = rm.create_room(
+            u1,
+            "connect4",
+            mode="multiplayer",
+            visibility="private",
+            ranked=True,
+            max_players=2,
+            bot_difficulty="tactical",
+            config={},
+        )
+        wait_code = wait["room_code"]
+        joined = rm.join_room(u2, wait_code)
+        wait_room = rm.rooms[wait_code]
+        p2_id = joined["player_id"]
+        ws_seat_gone = _FakeWebSocket(
+            on_accept=lambda: rm.handle_message(wait_room, p2_id, {"type": "leave_room"})
+        )
+        res_seat_gone = await rm.connect_socket(wait_code, u2, ws_seat_gone)
+        assert res_seat_gone is None
+        assert ws_seat_gone.accepted is True
+        assert ws_seat_gone.closed is not None and ws_seat_gone.closed[0] == 4003
+        assert ws_seat_gone.sent == []
+        assert wait_room.seat_by_user_id(u2["id"]) is None
+        assert p2_id not in wait_room.sockets
+
+        await rm.handle_message(wait_room, wait["player_id"], {"type": "leave_room"})
+
+        # 3. Reconnecting after GAME_OVER must NOT clear match_players.temp_bot_active in DB
+        mp = rm.create_room(
+            u1,
+            "connect4",
+            mode="multiplayer",
+            visibility="private",
+            ranked=True,
+            max_players=2,
+            bot_difficulty="tactical",
+            config={"first_player": "host"},
+        )
+        mp_code = mp["room_code"]
+        j_mp = rm.join_room(u2, mp_code)
+        mp_room = rm.rooms[mp_code]
+        ws1, ws2 = _FakeWebSocket(), _FakeWebSocket()
+        await rm.connect_socket(mp_code, u1, ws1)
+        await rm.connect_socket(mp_code, u2, ws2)
+        await rm.handle_message(mp_room, mp["player_id"], {"type": "start_game"})
+
+        await rm.disconnect_socket(mp_room, j_mp["player_id"], ws2)
+        await rm.handle_message(
+            mp_room,
+            mp["player_id"],
+            {"type": "set_temp_bot", "player_id": j_mp["player_id"], "enabled": True},
+        )
+        await rm.handle_message(mp_room, mp["player_id"], {"type": "resign"})
+        assert reg.get("connect4").is_game_over(mp_room.game)
+        assert mp_room.last_elo_summary is not None
+        assert mp_room.last_elo_summary["is_ranked"] is False
+
+        ws2_post = _FakeWebSocket()
+        post_conn = await rm.connect_socket(mp_code, u2, ws2_post)
+        assert post_conn is not None
+        finished_matches = db.list_user_matches(u2["id"], game_id="connect4")
+        match_row = next(m for m in finished_matches if m["match_id"] == mp_room.match_id)
+        u2_player_row = next(p for p in match_row["players"] if p["user_id"] == u2["id"])
+        assert u2_player_row["temp_bot_active"] is True
+
+        await rm.shutdown()
+        db.close()
+
+    asyncio.run(scenario())
+
+
+def test_async_create_and_join_acquire_prev_room_lock_on_auto_leave(tmp_path):
+    async def scenario() -> None:
+        db = PlatformDB(tmp_path / "async_locks.db")
+        u1 = db.create_user("al1", "AL1", "h", "#e63946")
+        u2 = db.create_user("al2", "AL2", "h", "#457b9d")
+        u3 = db.create_user("al3", "AL3", "h", "#2a9d8f")
+        reg = _make_registry()
+
+        rm = RoomManager(reg, db, disconnect_timeout_sec=5.0, bot_step_delay_sec=0.05)
+
+        r1 = await rm.create_room_async(
+            u1,
+            "connect4",
+            mode="multiplayer",
+            visibility="public",
+            ranked=True,
+            max_players=2,
+            bot_difficulty="tactical",
+            config={},
+        )
+        code1 = r1["room_code"]
+        j2 = await rm.join_room_async(u2, code1)
+        room1 = rm.rooms[code1]
+        ws2 = _FakeWebSocket()
+        await rm.connect_socket(code1, u2, ws2)
+
+        # 1. create_room_async must wait on room1.lock before detaching u1 and broadcasting
+        await room1.lock.acquire()
+        create_task = asyncio.create_task(
+            rm.create_room_async(
+                u1,
+                "connect4",
+                mode="multiplayer",
+                visibility="public",
+                ranked=True,
+                max_players=2,
+                bot_difficulty="tactical",
+                config={},
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert not create_task.done()
+        assert room1.seat_by_user_id(u1["id"]) is not None
+
+        room1.lock.release()
+        r2 = await create_task
+        assert room1.seat_by_user_id(u1["id"]) is None
+        assert room1.host_id == j2["player_id"]
+        assert any(
+            m.get("type") == "state_snapshot" and m["room"]["human_count"] == 1
+            for m in ws2.sent
+        )
+
+        # 2. join_room_async must wait on room2.lock before detaching u1 from waiting room2
+        code2 = r2["room_code"]
+        room2 = rm.rooms[code2]
+        r3 = await rm.create_room_async(
+            u3,
+            "connect4",
+            mode="multiplayer",
+            visibility="public",
+            ranked=True,
+            max_players=2,
+            bot_difficulty="tactical",
+            config={},
+        )
+        code3 = r3["room_code"]
+        room3 = rm.rooms[code3]
+
+        await room2.lock.acquire()
+        join_task = asyncio.create_task(rm.join_room_async(u1, code3))
+        await asyncio.sleep(0.02)
+        assert not join_task.done()
+        assert room2.seat_by_user_id(u1["id"]) is not None
+        assert room3.seat_by_user_id(u1["id"]) is None
+
+        room2.lock.release()
+        joined = await join_task
+        assert code2 not in rm.rooms
+        assert room3.seat_by_user_id(u1["id"]) is not None
+        assert room3.seat_by_user_id(u1["id"]).player_id == joined["player_id"]
 
         await rm.shutdown()
         db.close()

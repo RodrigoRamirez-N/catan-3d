@@ -155,6 +155,7 @@ class Connect4Adapter {
     if (targetTag === 'INPUT' || targetTag === 'SELECT' || targetTag === 'TEXTAREA') {
       return;
     }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (/^[1-9]$/.test(ev.key)) {
       const col = Number(ev.key) - 1;
       const priv = this.gameState.private_self;

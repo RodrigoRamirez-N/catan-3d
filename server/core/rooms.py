@@ -7,6 +7,7 @@ import copy
 import secrets
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
@@ -231,6 +232,9 @@ class RoomManager:
         self.lobby_sockets: dict[int, WebSocket] = {}
         self.app_loop: asyncio.AbstractEventLoop | None = None
         self._reaper_task: asyncio.Task[Any] | None = None
+        self._user_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]] = (
+            weakref.WeakKeyDictionary()
+        )
 
     # ------------------------------------------------------------------
     # Lifecycle, Recovery & Reaper
@@ -523,6 +527,43 @@ class RoomManager:
             raise ActionError("INVALID_DIFFICULTY", "Dificultad de IA inválida.")
         return bot_difficulty
 
+    def _get_user_lock(self, user_id: int) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        loop_locks = self._user_locks.get(loop)
+        if loop_locks is None:
+            loop_locks = {}
+            self._user_locks[loop] = loop_locks
+        lock = loop_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            loop_locks[user_id] = lock
+        return lock
+
+    def _enforce_user_on_room(
+        self,
+        room: Room,
+        user_id: int,
+        check_only: bool,
+    ) -> tuple[WebSocket | None, bool, bool] | None:
+        """Check or detach user_id from a single room; async callers hold room.lock."""
+        seat = room.seat_by_user_id(user_id)
+        if seat is None:
+            return None
+        plugin = self.registry.get(room.game_id)
+        if room.game is not None and not plugin.is_game_over(room.game):
+            raise ActionError(
+                "ACTIVE_MATCH_IN_PROGRESS",
+                "Ya tienes una partida en curso. Retómala o abandónala primero.",
+                extra={"active_room_code": room.code},
+            )
+        if check_only or seat.player_id is None:
+            return None
+        was_public_waiting = (
+            room.visibility == "public" and room.mode == "multiplayer" and room.game is None
+        )
+        ws_leaving, still_alive = self._detach_human_seat(room, seat.player_id)
+        return (ws_leaving, still_alive, was_public_waiting)
+
     def _enforce_single_active_room(
         self,
         user_id: int,
@@ -532,51 +573,59 @@ class RoomManager:
         for room in list(self.rooms.values()):
             if target_code is not None and room.code == target_code:
                 continue
-            seat = room.seat_by_user_id(user_id)
-            if seat is None:
+            detached = self._enforce_user_on_room(room, user_id, check_only=check_only)
+            if detached is None:
                 continue
-            plugin = self.registry.get(room.game_id)
-            if room.game is not None and not plugin.is_game_over(room.game):
-                raise ActionError(
-                    "ACTIVE_MATCH_IN_PROGRESS",
-                    "Ya tienes una partida en curso. Retómala o abandónala primero.",
-                    extra={"active_room_code": room.code},
+            ws_leaving, still_alive, was_public_waiting = detached
+            if ws_leaving is not None:
+                self._schedule_coro(
+                    lambda ws=ws_leaving: self._close_socket_quietly(ws, code=1000, reason="Cambió de sala"),
+                    room=room,
                 )
-            if not check_only and seat.player_id is not None:
-                was_public_waiting = (
-                    room.visibility == "public" and room.mode == "multiplayer" and room.game is None
+            if still_alive:
+                self._schedule_coro(
+                    lambda r=room: self._broadcast_state_locked(r),
+                    room=room,
                 )
-                ws_leaving, still_alive = self._detach_human_seat(room, seat.player_id)
-                if ws_leaving is not None:
-                    self._schedule_coro(
-                        lambda ws=ws_leaving: self._close_socket_quietly(ws, code=1000, reason="Cambió de sala"),
-                        room=room,
-                    )
-                if still_alive:
-                    self._schedule_coro(
-                        lambda r=room: self._broadcast_state_locked(r),
-                        room=room,
-                    )
-                if was_public_waiting:
-                    self._schedule_coro(lambda gid=room.game_id: self._broadcast_lobby(gid))
+            if was_public_waiting:
+                self._schedule_coro(lambda gid=room.game_id: self._broadcast_lobby(gid))
 
-    def create_room(
+    async def _enforce_single_active_room_async(
         self,
-        user: dict[str, Any],
-        game_id: str,
-        mode: str = "multiplayer",
-        visibility: str = "public",
-        ranked: bool = True,
-        max_players: int | None = None,
-        bot_difficulty: str = "tactical",
-        config: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Create a waiting room (or immediate solo match) for an authenticated user.
+        user_id: int,
+        target_code: str | None,
+        check_only: bool = False,
+    ) -> None:
+        for room in list(self.rooms.values()):
+            if target_code is not None and room.code == target_code:
+                continue
+            if room.seat_by_user_id(user_id) is None:
+                continue
+            ws_leaving: WebSocket | None = None
+            was_public_waiting = False
+            async with room.lock:
+                if self.rooms.get(room.code) is not room:
+                    continue
+                detached = self._enforce_user_on_room(room, user_id, check_only=check_only)
+                if detached is None:
+                    continue
+                ws_leaving, still_alive, was_public_waiting = detached
+                if still_alive:
+                    await self._broadcast_state(room, events=[])
+            if ws_leaving is not None:
+                await self._close_socket_quietly(ws_leaving, code=1000, reason="Cambió de sala")
+            if was_public_waiting:
+                await self._broadcast_lobby(room.game_id)
 
-        Intended to run on the application event loop (e.g. from ``async def`` routes);
-        task cancellations and follow-up broadcasts also dispatch thread-safely when
-        invoked off-loop.
-        """
+    def _validate_create_room_params(
+        self,
+        game_id: str,
+        mode: str,
+        visibility: str,
+        max_players: int | None,
+        bot_difficulty: str,
+        config: dict[str, Any] | None,
+    ) -> tuple[GameMetadata, int, dict[str, Any], str]:
         plugin = self.registry.get(game_id)
         meta = plugin.metadata()
 
@@ -593,10 +642,20 @@ class RoomManager:
             )
         validated_config = plugin.validate_config(config or {}, mp)
         diff = self._validate_difficulty(meta, bot_difficulty)
+        return meta, mp, validated_config, diff
 
+    def _build_and_register_room(
+        self,
+        user: dict[str, Any],
+        meta: GameMetadata,
+        mode: str,
+        visibility: str,
+        ranked: bool,
+        max_players: int,
+        diff: str,
+        validated_config: dict[str, Any],
+    ) -> tuple[Room, dict[str, Any]]:
         user_id = int(user["id"])
-        self._enforce_single_active_room(user_id, target_code=None)
-
         effective_visibility = "private" if mode == "solo" else visibility
         effective_ranked = False if mode == "solo" else bool(ranked)
         code = self._generate_code(meta.code_prefix)
@@ -606,7 +665,7 @@ class RoomManager:
             mode=mode,
             visibility=effective_visibility,
             requested_ranked=effective_ranked,
-            max_players=mp,
+            max_players=max_players,
             default_bot_difficulty=diff,
             config=validated_config,
             seats=[Seat(seat_index=i) for i in range(meta.max_players)],
@@ -622,7 +681,7 @@ class RoomManager:
         room.host_id = host_id
 
         if mode == "solo":
-            for i in range(1, mp):
+            for i in range(1, max_players):
                 room.seats[i].player_id = room.next_player_id()
                 room.seats[i].user_id = None
                 room.seats[i].name = BOT_NAMES[i % len(BOT_NAMES)]
@@ -633,21 +692,82 @@ class RoomManager:
             self._init_game(room)
 
         self.rooms[code] = room
-        if room.visibility == "public" and room.mode == "multiplayer":
-            self._schedule_coro(lambda gid=room.game_id: self._broadcast_lobby(gid))
-
-        return {
+        return room, {
             "room_code": code,
             "player_id": host_id,
             "room": self._room_public_dict(room),
         }
 
+    def create_room(
+        self,
+        user: dict[str, Any],
+        game_id: str,
+        mode: str = "multiplayer",
+        visibility: str = "public",
+        ranked: bool = True,
+        max_players: int | None = None,
+        bot_difficulty: str = "tactical",
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create a waiting room (or immediate solo match) for an authenticated user.
+
+        Intended for synchronous unit tests and off-loop callers; async route handlers
+        should use ``create_room_async`` so previous-room locks are acquired cleanly.
+        """
+        meta, mp, validated_config, diff = self._validate_create_room_params(
+            game_id, mode, visibility, max_players, bot_difficulty, config
+        )
+        self._enforce_single_active_room(int(user["id"]), target_code=None)
+        room, payload = self._build_and_register_room(
+            user, meta, mode, visibility, ranked, mp, diff, validated_config
+        )
+        if room.visibility == "public" and room.mode == "multiplayer":
+            self._schedule_coro(lambda gid=room.game_id: self._broadcast_lobby(gid))
+        return payload
+
+    async def create_room_async(
+        self,
+        user: dict[str, Any],
+        game_id: str,
+        mode: str = "multiplayer",
+        visibility: str = "public",
+        ranked: bool = True,
+        max_players: int | None = None,
+        bot_difficulty: str = "tactical",
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Async variant of create_room that acquires previous-room locks before detaching."""
+        meta, mp, validated_config, diff = self._validate_create_room_params(
+            game_id, mode, visibility, max_players, bot_difficulty, config
+        )
+        user_id = int(user["id"])
+        async with self._get_user_lock(user_id):
+            await self._enforce_single_active_room_async(user_id, target_code=None)
+            room, payload = self._build_and_register_room(
+                user, meta, mode, visibility, ranked, mp, diff, validated_config
+            )
+        if room.visibility == "public" and room.mode == "multiplayer":
+            await self._broadcast_lobby(room.game_id)
+        return payload
+
+    def _seat_user_in_room(self, room: Room, user: dict[str, Any], open_seat: Seat) -> str:
+        pid = room.next_player_id()
+        open_seat.player_id = pid
+        open_seat.user_id = int(user["id"])
+        open_seat.username = user.get("username")
+        open_seat.name = _clean_display_name(user)
+        open_seat.avatar_color = user.get("avatar_color") or DEFAULT_AVATAR_COLOR
+        open_seat.is_bot = False
+        open_seat.connected = False
+        open_seat.disconnected_at = None
+        open_seat.temp_bot_takeover = False
+        return pid
+
     def join_room(self, user: dict[str, Any], code: str) -> dict[str, Any]:
         """Seat an authenticated user in room code, or return their existing seat idempotently.
 
-        Intended to run on the application event loop (e.g. from ``async def`` routes);
-        task cancellations and follow-up broadcasts also dispatch thread-safely when
-        invoked off-loop.
+        Intended for synchronous unit tests and off-loop callers; async route handlers
+        should use ``join_room_async`` so room locks are acquired cleanly.
         """
         norm_code = code.strip().upper()
         room = self.rooms.get(norm_code)
@@ -676,16 +796,7 @@ class RoomManager:
         # Auto-leave any waiting or finished room only after verifying target room is joinable
         self._enforce_single_active_room(user_id, target_code=room.code, check_only=False)
 
-        pid = room.next_player_id()
-        open_seat.player_id = pid
-        open_seat.user_id = user_id
-        open_seat.username = user.get("username")
-        open_seat.name = _clean_display_name(user)
-        open_seat.avatar_color = user.get("avatar_color") or DEFAULT_AVATAR_COLOR
-        open_seat.is_bot = False
-        open_seat.connected = False
-        open_seat.disconnected_at = None
-        open_seat.temp_bot_takeover = False
+        pid = self._seat_user_in_room(room, user, open_seat)
 
         self._schedule_coro(lambda r=room: self._broadcast_state_locked(r), room=room)
         if room.visibility == "public" and room.mode == "multiplayer":
@@ -696,6 +807,71 @@ class RoomManager:
             "player_id": pid,
             "room": self._room_public_dict(room),
         }
+
+    async def join_room_async(self, user: dict[str, Any], code: str) -> dict[str, Any]:
+        """Async variant of join_room that locks rooms across checks, detachment, and seating."""
+        norm_code = code.strip().upper()
+        user_id = int(user["id"])
+
+        async with self._get_user_lock(user_id):
+            room = self.rooms.get(norm_code)
+            if room is None:
+                raise ActionError("ROOM_NOT_FOUND", "No existe una sala con ese código.")
+
+            async with room.lock:
+                if self.rooms.get(norm_code) is not room:
+                    raise ActionError("ROOM_NOT_FOUND", "No existe una sala con ese código.")
+                existing = room.seat_by_user_id(user_id)
+                if existing is not None and existing.player_id is not None:
+                    return {
+                        "room_code": room.code,
+                        "player_id": existing.player_id,
+                        "room": self._room_public_dict(room),
+                    }
+
+            # Block before checking target state so active matches always surface ACTIVE_MATCH_IN_PROGRESS
+            await self._enforce_single_active_room_async(user_id, target_code=room.code, check_only=True)
+
+            async with room.lock:
+                if self.rooms.get(norm_code) is not room:
+                    raise ActionError("ROOM_NOT_FOUND", "No existe una sala con ese código.")
+                if room.game is not None:
+                    raise ActionError("GAME_ALREADY_STARTED", "La partida en esta sala ya comenzó.")
+                if next((s for s in room.seats[: room.max_players] if not s.is_occupied()), None) is None:
+                    raise ActionError("ROOM_FULL", "La sala está llena.")
+
+            # Auto-leave any waiting or finished room only after verifying target room is joinable
+            await self._enforce_single_active_room_async(user_id, target_code=room.code, check_only=False)
+
+            async with room.lock:
+                if self.rooms.get(norm_code) is not room:
+                    raise ActionError("ROOM_NOT_FOUND", "No existe una sala con ese código.")
+                existing = room.seat_by_user_id(user_id)
+                if existing is not None and existing.player_id is not None:
+                    return {
+                        "room_code": room.code,
+                        "player_id": existing.player_id,
+                        "room": self._room_public_dict(room),
+                    }
+                if room.game is not None:
+                    raise ActionError("GAME_ALREADY_STARTED", "La partida en esta sala ya comenzó.")
+                open_seat = next((s for s in room.seats[: room.max_players] if not s.is_occupied()), None)
+                if open_seat is None:
+                    raise ActionError("ROOM_FULL", "La sala está llena.")
+
+                pid = self._seat_user_in_room(room, user, open_seat)
+                await self._broadcast_state(room, events=[])
+                payload = {
+                    "room_code": room.code,
+                    "player_id": pid,
+                    "room": self._room_public_dict(room),
+                }
+                should_broadcast_lobby = room.visibility == "public" and room.mode == "multiplayer"
+
+        if should_broadcast_lobby:
+            await self._broadcast_lobby(room.game_id)
+
+        return payload
 
     # ------------------------------------------------------------------
     # WebSocket Lobby & Room Connections
@@ -725,70 +901,84 @@ class RoomManager:
         ws: WebSocket,
     ) -> tuple[Room, Seat] | None:
         """Authenticate seat ownership, attach WebSocket, reclaim temp bot, and sync state."""
-        room = self.rooms.get(code.strip().upper())
+        norm_code = code.strip().upper()
+        room = self.rooms.get(norm_code)
         if room is None:
             await ws.close(code=4004, reason="Sala no encontrada")
             return None
 
-        seat = room.seat_by_user_id(int(user["id"]))
+        user_id = int(user["id"])
+        seat = room.seat_by_user_id(user_id)
         if seat is None or seat.player_id is None:
             await ws.close(code=4003, reason="No perteneces a esta sala")
             return None
 
         await ws.accept()
-        room.loop = asyncio.get_running_loop()
         plugin = self.registry.get(room.game_id)
         host_promoted = False
+        old_ws: WebSocket | None = None
+        close_args: tuple[int, str] | None = None
 
         async with room.lock:
-            old_ws = room.sockets.get(seat.player_id)
-            room.sockets[seat.player_id] = ws
-            seat.connected = True
-            seat.disconnected_at = None
-            room.all_disconnected_since = None
+            if self.rooms.get(norm_code) is not room:
+                close_args = (4004, "Sala no encontrada")
+            elif room.seat_by_user_id(user_id) is not seat or seat.player_id is None:
+                close_args = (4003, "No perteneces a esta sala")
+            else:
+                room.loop = asyncio.get_running_loop()
+                old_ws = room.sockets.get(seat.player_id)
+                room.sockets[seat.player_id] = ws
+                seat.connected = True
+                seat.disconnected_at = None
+                room.all_disconnected_since = None
 
-            disc_task = room.disconnect_tasks.pop(seat.player_id, None)
-            self._cancel_task(disc_task)
+                disc_task = room.disconnect_tasks.pop(seat.player_id, None)
+                self._cancel_task(disc_task)
 
-            if seat.temp_bot_takeover:
-                seat.temp_bot_takeover = False
-                if room.match_id is not None:
-                    self.db.set_temp_bot_active(room.match_id, seat.seat_index, False)
-
-            if room.host_id != seat.player_id:
-                host_seat = room.seat_by_player_id(room.host_id)
-                if host_seat is None or (
-                    not host_seat.is_bot
-                    and not host_seat.connected
-                    and host_seat.disconnected_at is not None
-                    and (time.time() - host_seat.disconnected_at) >= self.disconnect_timeout_sec
-                ):
-                    room.host_id = seat.player_id
-                    host_promoted = True
+                game_over = room.game is not None and plugin.is_game_over(room.game)
+                if seat.temp_bot_takeover and not game_over:
+                    seat.temp_bot_takeover = False
                     if room.match_id is not None:
-                        self.db.update_match_host(room.match_id, seat.user_id)
+                        self.db.set_temp_bot_active(room.match_id, seat.seat_index, False)
 
-            if room.game is not None:
-                plugin.sync_player_flags(room.game, room.seats[: room.max_players])
+                if room.host_id != seat.player_id:
+                    host_seat = room.seat_by_player_id(room.host_id)
+                    if host_seat is None or (
+                        not host_seat.is_bot
+                        and not host_seat.connected
+                        and host_seat.disconnected_at is not None
+                        and (time.time() - host_seat.disconnected_at) >= self.disconnect_timeout_sec
+                    ):
+                        room.host_id = seat.player_id
+                        host_promoted = True
+                        if room.match_id is not None:
+                            self.db.update_match_host(room.match_id, seat.user_id)
 
-            try:
-                await self._send_snapshot(room, seat.player_id, ws, events=[])
-            except Exception:
-                if room.sockets.get(seat.player_id) is ws:
-                    room.sockets.pop(seat.player_id, None)
-                self._mark_disconnected(room, seat.player_id)
-                await self._broadcast_state(room, events=[])
-                if old_ws is not None and old_ws is not ws:
-                    await self._close_socket_quietly(old_ws, code=4000, reason="Reconectado en otra pestaña")
-                if host_promoted and room.game is None and room.visibility == "public":
-                    await self._broadcast_lobby(room.game_id)
-                raise
+                if room.game is not None:
+                    plugin.sync_player_flags(room.game, room.seats[: room.max_players])
 
-            await self._broadcast_state(room, events=[], exclude={seat.player_id})
+                try:
+                    await self._send_snapshot(room, seat.player_id, ws, events=[])
+                except Exception:
+                    if room.sockets.get(seat.player_id) is ws:
+                        room.sockets.pop(seat.player_id, None)
+                    self._mark_disconnected(room, seat.player_id)
+                    await self._broadcast_state(room, events=[])
+                    if old_ws is not None and old_ws is not ws:
+                        await self._close_socket_quietly(old_ws, code=4000, reason="Reconectado en otra pestaña")
+                    if host_promoted and room.game is None and room.visibility == "public":
+                        await self._broadcast_lobby(room.game_id)
+                    raise
 
-            if room.game is not None and not plugin.is_game_over(room.game) and not room.paused:
-                self._sync_plugin_timer(room)
-                self._ensure_bot_loop(room)
+                await self._broadcast_state(room, events=[], exclude={seat.player_id})
+
+                if room.game is not None and not game_over and not room.paused:
+                    self._sync_plugin_timer(room)
+                    self._ensure_bot_loop(room)
+
+        if close_args is not None:
+            await self._close_socket_quietly(ws, code=close_args[0], reason=close_args[1])
+            return None
 
         if host_promoted and room.game is None and room.visibility == "public":
             await self._broadcast_lobby(room.game_id)
@@ -815,6 +1005,8 @@ class RoomManager:
         msg_type = data.get("type")
         try:
             async with room.lock:
+                if self.rooms.get(room.code) is not room or room.seat_by_player_id(player_id) is None:
+                    return
                 plugin = self.registry.get(room.game_id)
 
                 if msg_type == "configure_room":

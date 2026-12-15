@@ -272,7 +272,7 @@ def create_platform_router(
     ) -> dict[str, Any]:
         user = _require_user(request)
         try:
-            return room_manager.create_room(
+            return await room_manager.create_room_async(
                 user=user,
                 game_id=game_id,
                 mode=req.mode,
@@ -296,7 +296,7 @@ def create_platform_router(
     async def api_join_room(code: str, request: Request) -> dict[str, Any]:
         user = _require_user(request)
         try:
-            return room_manager.join_room(user, code)
+            return await room_manager.join_room_async(user, code)
         except ActionError as exc:
             raise _action_http_exception(exc) from exc
 
@@ -319,8 +319,8 @@ def create_platform_router(
             except ActionError:
                 await ws.close(code=4004, reason="Juego no encontrado")
                 return
-        await room_manager.connect_lobby_socket(ws, game_id=game_id)
         try:
+            await room_manager.connect_lobby_socket(ws, game_id=game_id)
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":

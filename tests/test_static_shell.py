@@ -110,6 +110,8 @@ def test_game_adapters_implement_lifecycle_and_contract_testids() -> None:
     for hook in ("c4-col-", "btn-resign", "btn-leave-game", "c4-elo-summary", "btn-banner-vote-abort"):
         assert hook in c4_adapter, f"Missing Conecta 4 hook: {hook}"
 
+    assert "ev.ctrlKey || ev.metaKey || ev.altKey" in c4_adapter
+
 
 
 def test_platform_shell_has_no_game_specific_branches() -> None:
