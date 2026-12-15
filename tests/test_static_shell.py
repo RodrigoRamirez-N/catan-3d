@@ -94,7 +94,14 @@ def test_game_adapters_implement_lifecycle_and_contract_testids() -> None:
     assert "_boundResize" in catan_scene
     assert "removeEventListener" in catan_scene
     assert "cancelAnimationFrame" in catan_scene
+    assert "this.outputPass" in catan_scene
+    assert "composer?.passes" in catan_scene
     assert "dispose()" in catan_hud
+    assert "s.avatar_color" in catan_modals
+    assert "isResignation" in c4_adapter
+
+    styles_css = (STATIC_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+    assert ".catan-view .catan-view" not in styles_css
 
     for hook in ("btn-stay-game", "btn-leave-temp", "btn-abandon-match", "btn-vote-abort", "btn-back-hub", "btn-rematch"):
         assert hook in catan_modals, f"Missing Catán modal hook: {hook}"

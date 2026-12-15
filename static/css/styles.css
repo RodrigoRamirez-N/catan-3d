@@ -1190,7 +1190,7 @@ input[type="text"]:focus, select:focus {
     top: 152px;
     max-height: calc(100vh - 340px);
   }
-  .catan-view .catan-view .board-hover-tip.touch-pinned {
+  .catan-view .board-hover-tip.touch-pinned {
     bottom: 184px;
   }
 }

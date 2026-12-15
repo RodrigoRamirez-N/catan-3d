@@ -554,8 +554,12 @@ class Connect4Adapter {
 
     if (game.phase === 'GAME_OVER') {
       const winner = game.players.find((p) => p.id === game.winner_id);
+      const hasWinningCells = Array.isArray(game.winning_cells) && game.winning_cells.length > 0;
+      const isResignation = Boolean(!game.is_draw && !hasWinningCells && game.winner_id);
       const resigner = game.resigned_by
         ? game.players.find((p) => p.id === game.resigned_by)
+        : isResignation
+        ? game.players.find((p) => p.id !== game.winner_id)
         : null;
       const headline = game.is_draw
         ? '🤝 ¡Empate!'

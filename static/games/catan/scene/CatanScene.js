@@ -45,10 +45,12 @@ export class CatanScene {
 
     // Post-processing: RenderPass -> selective UnrealBloomPass -> OutputPass
     this.composer = new EffectComposer(this.renderer);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.renderPass = new RenderPass(this.scene, this.camera);
+    this.composer.addPass(this.renderPass);
     this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.30, 0.44, 0.86);
     this.composer.addPass(this.bloomPass);
-    this.composer.addPass(new OutputPass());
+    this.outputPass = new OutputPass();
+    this.composer.addPass(this.outputPass);
 
     // Smooth collector's tabletop OrbitControls
     this.controls = new OrbitControls(this.camera, canvas);
@@ -561,7 +563,12 @@ export class CatanScene {
     }
 
     this.controls?.dispose?.();
-    this.bloomPass?.dispose?.();
+    for (const pass of this.composer?.passes || []) {
+      pass.dispose?.();
+    }
+    this.renderPass = null;
+    this.bloomPass = null;
+    this.outputPass = null;
     this.composer?.dispose?.();
 
     const disposedGeos = new Set();

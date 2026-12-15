@@ -162,7 +162,7 @@ class CatanAdapter {
           this._refreshUI();
         },
         onOpenCosts: () => this.modals?.openCosts(),
-        onOpenHostControls: () => this.modals?.openHostControls(this.roomState),
+        onOpenHostControls: () => this.modals?.openHostControls(this.roomState, this.gameState),
         onResumeRoom: () => this._sendControl({ type: 'resume_room' }),
         onVoteAbort: (vote) => this._sendControl({ type: 'vote_abort', vote }),
         onLeaveRoom: () => this._requestLeaveRoom(),

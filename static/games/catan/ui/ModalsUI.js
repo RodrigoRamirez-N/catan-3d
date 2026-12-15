@@ -19,6 +19,11 @@ function esc(str) {
     .replace(/'/g, '&#39;');
 }
 
+function safeColor(color, fallback = '#d7a64d') {
+  const val = String(color ?? '').trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(val) ? val : fallback;
+}
+
 export class ModalsUI {
   constructor(rootEl, callbacks) {
     this.root = rootEl;
@@ -520,8 +525,11 @@ export class ModalsUI {
   }
 
   // 8. Host Room Controls (Pause / Resume / Temp Bot Takeover)
-  openHostControls(room) {
+  openHostControls(room, game = null) {
     const humanSeats = room.seats.filter((s) => s.player_id && !s.is_bot);
+    const playerColorById = new Map(
+      (Array.isArray(game?.players) ? game.players : []).map((p) => [p.id, p.color_hex])
+    );
     this._open(
       'host',
       `
@@ -546,11 +554,12 @@ export class ModalsUI {
       }
       <div style="display:flex;flex-direction:column;gap:8px;">
         ${humanSeats
-          .map(
-            (s) => `
+          .map((s) => {
+            const swatchColor = safeColor(s.avatar_color || playerColorById.get(s.player_id), '#d7a64d');
+            return `
           <div class="seat-card">
             <div class="seat-left">
-              <span class="color-swatch" style="background:${esc(s.color_hex)};"></span>
+              <span class="color-swatch" style="background:${esc(swatchColor)};"></span>
               <div>
                 <strong>${esc(s.name)}</strong>
                 <div class="seat-meta">${s.connected ? '🟢 Conectado' : s.temp_bot_takeover ? '🤖 Relevo temporal activo' : '🔴 Desconectado'}</div>
@@ -564,8 +573,8 @@ export class ModalsUI {
                 : ''
             }
           </div>
-        `
-          )
+        `;
+          })
           .join('')}
       </div>
       `
