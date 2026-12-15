@@ -2,10 +2,12 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Catán 3D — Edición Coleccionista</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mesa de Juegos — Plataforma Multijugador</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpolygon points='32,4 58,18 58,46 32,60 6,46 6,18' fill='%23d7a64d' stroke='%23181108' stroke-width='4'/%3E%3Ctext x='32' y='40' font-size='26' text-anchor='middle' fill='%23181108'%3E%E2%99%9B%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/css/styles.css" />
+  <link rel="stylesheet" href="/static/css/platform.css" />
+  <link rel="stylesheet" href="/static/games/connect4/connect4.css" />
   <script type="importmap">
     {
       "imports": {
@@ -16,31 +18,15 @@
   </script>
 </head>
 <body>
-  <!-- Full-viewport 3D WebGL Diorama Canvas -->
-  <div id="canvas-wrap">
-    <canvas id="catan-canvas"></canvas>
-    <div id="floating-labels"></div>
-  </div>
+  <!-- Platform Shell SPA Root (Auth, Catalog, Game Hub, Waiting Room, Profile) -->
+  <div id="platform-root" class="platform-root"></div>
 
-  <!-- Lobby Overlay (Solo 1-Click & Multiplayer Rooms) -->
-  <div id="lobby-overlay" class="overlay-backdrop"></div>
+  <!-- Active Game Adapter Mount Point -->
+  <div id="game-mount" class="game-mount hidden"></div>
 
-  <!-- In-Game HUD Layer -->
-  <div id="hud-root" class="hud-root hidden">
-    <header id="hud-top" class="hud-top"></header>
-    <div id="paused-banner" class="paused-banner hidden"></div>
-    <div id="award-banner" class="award-banner hidden"></div>
-    <aside id="floating-trades" class="floating-trades"></aside>
-    <aside id="hud-log-drawer" class="hud-log-drawer collapsed"></aside>
-    <footer id="hud-bottom" class="hud-bottom"></footer>
-  </div>
-
-  <!-- Action Modals (Trade, Discard, Steal, Dev Card Pickers, Costs, Victory) -->
-  <div id="modal-root" class="modal-root hidden"></div>
-
-  <!-- Toast Stack for Errors & Quick Feedback -->
+  <!-- Global Toast Stack -->
   <div id="toast-root" class="toast-root"></div>
 
-  <script type="module" src="/static/js/main.js"></script>
+  <script type="module" src="/static/platform/app.js"></script>
 </body>
 </html>

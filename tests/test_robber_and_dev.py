@@ -1,8 +1,8 @@
 import pytest
 
-from server.engine.constants import RESOURCES
-from server.engine.game import CatanGame
-from server.engine.models import ActionError, DevCard
+from server.games.catan.engine.constants import RESOURCES
+from server.games.catan.engine.game import CatanGame
+from server.games.catan.engine.models import ActionError, DevCard
 
 
 def _setup_game(seed: int = 31, n: int = 3) -> CatanGame:

@@ -1,6 +1,6 @@
-from server.ai.bot import CatanBot, execute_action
-from server.engine.constants import RESOURCES
-from server.engine.game import CatanGame
+from server.games.catan.ai.bot import CatanBot, execute_action
+from server.games.catan.engine.constants import RESOURCES
+from server.games.catan.engine.game import CatanGame
 
 
 def test_20_full_bot_games_reach_10_vp_without_deadlock():
